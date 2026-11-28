@@ -1,0 +1,28 @@
+#include <winver.h>
+
+100 ICON "reign.ico"
+
+1 VERSIONINFO
+FILEVERSION     1,5,0,0
+PRODUCTVERSION  1,5,0,0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "加纳Brightchaserove"
+            VALUE "FileDescription",  "ReignLaunch Updater"
+            VALUE "FileVersion",      "1.5.0.0"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 加纳Brightchaserove. MIT License."
+            VALUE "OriginalFilename", "Updater.exe"
+            VALUE "ProductName",      "ReignLaunch Updater"
+            VALUE "ProductVersion",   "1.5.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

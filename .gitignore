@@ -1,0 +1,7 @@
+﻿*.o
+*.exe
+*.a
+split/
+tools/
+third_party/
+FL/
