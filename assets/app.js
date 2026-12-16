@@ -109,7 +109,9 @@ function renderMeta(info) {
   }
   if (meta) {
     const parts = ['Windows 7 SP1 及以上', '64 位'];
-    if (info.size) parts.push(`文件大小 ${(info.size / 1024 / 1024).toFixed(1)} MB`);
+    // 只有拿到可信的大小才显示，避免把重写页/错误页的字节数当成 exe 大小
+    const mb = info.size ? (info.size / 1024 / 1024) : 0;
+    if (mb >= 1 && mb <= 100) parts.push(`文件大小 ${mb.toFixed(1)} MB`);
     meta.textContent = parts.join(' · ');
   }
 }
@@ -217,11 +219,20 @@ async function pickFastest() {
 }
 
 // 站点文件的真实大小
+// 注意：站点是 EdgeOne Pages，未知路径会被重写成 index.html 并返回 200。
+// 所以 HEAD 拿到的可能不是 exe 而是首页 HTML，此时 content-length 是 HTML 的长度。
+// 必须校验 Content-Type，并且大小要在合理范围内，否则一律判为无效。
 async function localSize() {
   try {
     const r = await fetch(LOCAL_EXE, { method: 'HEAD', cache: 'no-store' });
+    if (!r.ok) return 0;
+    // 兜底重写陷阱：拿到的是 HTML，不是 exe
+    const ct = (r.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('text/plain')) return 0;
     const len = parseInt(r.headers.get('content-length') || '0', 10);
-    return isNaN(len) ? 0 : len;
+    // 正常 exe 应在 1MB ~ 100MB 之间；小于 1MB 基本是 SPA 回退或错误页
+    if (!isFinite(len) || len < 1024 * 1024 || len > 100 * 1024 * 1024) return 0;
+    return len;
   } catch (_) {
     return 0;
   }
@@ -232,11 +243,12 @@ async function init() {
   const info = await fetchReleaseMeta();
   renderMeta(info);
 
+  // 默认用 GitHub Release 里的真实大小；站点 HEAD 拿到合理的 exe 大小才覆盖它
   const size = await localSize();
   if (info && size) {
     info.size = size;
-    renderMeta(info);
   }
+  if (info) renderMeta(info);
 
   bindDownloadButtons();
   bestSrc = await pickFastest();
