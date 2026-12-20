@@ -339,7 +339,15 @@ function githubSize(info) {
 
 // ── 官方公告 ─────────────────────────
 // 置顶公告（写死，永远显示，不依赖网络）+ GitHub Releases 的 body 作为历史公告
-const PINNED_NEWS = [];
+const PINNED_NEWS = [
+  {
+    tag: '公告',
+    tagClass: '',
+    title: '1.0.0 正式版已发布',
+    date: '2026年12月20日',
+    body: 'ReignLaunch 1.0.0 正式版已发布，首个正式版本。欢迎前往下载体验。',
+  },
+];
 
 function renderAnnouncements(info) {
   const box = $('#newsList');
