@@ -1,7 +1,7 @@
 /**
  * EdgeOne Pages Function: GET /api/download
  *
- * 让用户从本站域名直接下载最新版 ReignLaunch.exe，不再跳转 github.com。
+ * 让用户从本站域名直接下载最新版 RL.exe，不再跳转 github.com。
  * 边缘节点回源 GitHub Releases，并把文件缓存在边缘（1 小时），
  * 后续用户命中缓存，速度取决于 EdgeOne CDN 而不是 GitHub。
  *
@@ -10,7 +10,7 @@
  */
 
 const REPO = 'ShadowForgekin/ReignLaunch';
-const ASSET_NAME = /^ReignLaunch\.exe$/i;
+const ASSET_NAME = /^(RL|ReignLaunch)\.exe$/i;
 
 export async function onRequest(context) {
   const { request } = context;

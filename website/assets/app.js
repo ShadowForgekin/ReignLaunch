@@ -15,9 +15,9 @@ const REPO = 'ShadowForgekin/ReignLaunch';
 // 注意：仓库的最新 Release 是 pre-release，`releases/latest/download/...`
 // 只认非预发布版本，会 404 —— 所以必须用具体 tag。
 // 这个 tag 由 fetchReleaseMeta() 取到的最新发布动态更新；这里的值是兜底。
-let dlTag = 'v1.5.0-rc3';
+let dlTag = 'v1.0.0';
 const releaseExe = (tag) =>
-  `https://github.com/${REPO}/releases/download/${tag}/ReignLaunch.exe`;
+  `https://github.com/${REPO}/releases/download/${tag}/RL.exe`;
 const releaseExeProxy = (tag) =>
   `https://gh-proxy.com/${releaseExe(tag)}`;
 
@@ -184,7 +184,7 @@ function downloadVia(btn) {
   const click = (url) => {
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'ReignLaunch.exe';
+    a.download = 'RL.exe';
     a.rel = 'noopener';
     a.style.display = 'none';
     document.body.appendChild(a);
