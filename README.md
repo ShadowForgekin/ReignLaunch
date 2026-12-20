@@ -1,6 +1,8 @@
-﻿# ReignLaunch
+# ReignLaunch
 
 轻量级 Minecraft 启动器 · C++17 + FLTK
+
+> 官网：https://reignlaunch.gicp.fun
 
 ## 平台支持
 
@@ -18,6 +20,7 @@
 
 - 多账户（离线 / 第三方皮肤站 / 微软登录）
 - 版本管理 · 加载器自动安装（Fabric / Quilt / Forge / NeoForge）
+- 模组下载（Modrinth / CurseForge 双源搜索，可选下载目录）
 - 内置下载器（libcurl + HTTP/2，BMCLAPI 镜像加速）
 - 自定义标题栏 · 下载进度浮窗 · 实时速度
 - 深色 UI · 中文优化
@@ -25,6 +28,11 @@
 ## 下载
 
 从 [Releases](https://github.com/ShadowForgekin/ReignLaunch/releases) 下载 `ReignLaunch.exe`，无需安装。
+
+## 官网
+
+官网源码位于 [website/](website/) 目录，可直接部署到任意静态托管：
+https://reignlaunch.gicp.fun
 
 ## 构建
 
@@ -41,11 +49,11 @@ build.bat
 
 ## 版本
 
-v1.5.0 RC 3 — **RC 阶段最后一个版本**，下个版本将更新到 1.0.0 正式版
+**v1.0.0 正式版**（2026-12-20）— 首个正式版本
 
 ## 制作人
 
-加纳Brightchaserove（抖音）
+加纳GanarilMyrth（抖音）
 
 ## 许可
 
