@@ -1,3 +1,14 @@
+
+//  ReignLaunch — Minecraft 启动器   (仅支持 Windows x64)
+// ============================================================================
+
+#ifndef _WIN32
+#  error "ReignLaunch only supports Windows. Linux/macOS port is planned."
+#endif
+#if defined(_WIN32) && !defined(_WIN64)
+#  error "ReignLaunch requires 64-bit toolchain (x86_64)."
+#endif
+
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
@@ -261,74 +272,83 @@ static std::atomic<long long>  g_taskBytesTotal{ 0 };
 static std::atomic<bool>       g_taskPaused{ false };
 
 // by 下载线程：把一个文件登记成任务（返回任务在列表中的下标）
+static void TaskRefreshCounters();   // forward
+
 static void TaskBegin(const std::string& destPath, const std::string& displayName,
                       TaskGroup g, long long total) {
-    std::lock_guard<std::mutex> lk(g_taskMtx);
-    // 同一路径只保留一条（重复任务合并）
-    for (auto& t : g_tasks) {
-        if (t.key == destPath) {
-            t.state = TS_DOWNLOADING;
-            t.got = 0;
-            t.total = total;
-            t.speed = 0;
-            t.lastTick = (long long)GetTickCount64();
-            t.lastBytes = 0;
-            t.err.clear();
-            return;
-        }
-    }
-    DlTaskItem t;
-    t.key = destPath;
-    t.name = displayName;
-    t.group = g;
-    t.state = TS_DOWNLOADING;
-    t.total = total;
-    t.lastTick = (long long)GetTickCount64();
-    g_tasks.push_back(std::move(t));
-    g_taskTotalCnt = (int)g_tasks.size();
-}
-
-// 进度更新（下载循环里高频调用，尽量轻）
-static void TaskProgress(const std::string& destPath, long long got) {
-    std::lock_guard<std::mutex> lk(g_taskMtx);
-    for (auto& t : g_tasks) {
-        if (t.key != destPath) continue;
-        t.got = got;
-        long long now = (long long)GetTickCount64();
-        long long dt = now - t.lastTick;
-        if (dt >= 400) {
-            double inst = (double)(got - t.lastBytes) * 1000.0 / (double)dt;
-            // 指数平滑，避免数字乱跳
-            t.speed = (t.speed <= 0.0) ? inst : (t.speed * 0.6 + inst * 0.4);
-            t.lastTick = now;
-            t.lastBytes = got;
-            // 同时更新全局总速度（原子，UI 直接读，无需加锁）
-            {
-                long long sp = 0;
-                for (auto& tt : g_tasks) if (tt.state == TS_DOWNLOADING) sp += (long long)tt.speed;
-                g_taskBytesPerSec = sp;
+    {
+        std::lock_guard<std::mutex> lk(g_taskMtx);
+        bool found = false;
+        for (auto& t : g_tasks) {
+            if (t.key == destPath) {
+                t.state = TS_DOWNLOADING;
+                t.got = 0;
+                t.total = total;
+                t.speed = 0;
+                t.lastTick = (long long)GetTickCount64();
+                t.lastBytes = 0;
+                t.err.clear();
+                found = true;
+                break;
             }
         }
-        return;
+        if (!found) {
+            DlTaskItem t;
+            t.key = destPath;
+            t.name = displayName;
+            t.group = g;
+            t.state = TS_DOWNLOADING;
+            t.total = total;
+            t.lastTick = (long long)GetTickCount64();
+            g_tasks.push_back(std::move(t));
+        }
     }
+    TaskRefreshCounters();
 }
 
+
+// 进度更新（下载循环里高频调用，尽量轻）
+
+static void TaskProgress(const std::string& destPath, long long got) {
+    {
+        std::lock_guard<std::mutex> lk(g_taskMtx);
+        for (auto& t : g_tasks) {
+            if (t.key != destPath) continue;
+            t.got = got;
+            long long now = (long long)GetTickCount64();
+            long long dt = now - t.lastTick;
+            if (dt >= 400) {
+                double inst = (double)(got - t.lastBytes) * 1000.0 / (double)dt;
+                t.speed = (t.speed <= 0.0) ? inst : (t.speed * 0.6 + inst * 0.4);
+                t.lastTick = now;
+                t.lastBytes = got;
+            }
+            break;
+        }
+    }
+    TaskRefreshCounters();
+}
 static void TaskSetTotal(const std::string& destPath, long long total) {
-    std::lock_guard<std::mutex> lk(g_taskMtx);
-    for (auto& t : g_tasks)
-        if (t.key == destPath) { t.total = total; return; }
+    {
+        std::lock_guard<std::mutex> lk(g_taskMtx);
+        for (auto& t : g_tasks)
+            if (t.key == destPath) { t.total = total; break; }
+    }
+    TaskRefreshCounters();
 }
 
-static void TaskFinish(const std::string& destPath, TaskState st, const std::string& err = "") {
-    std::lock_guard<std::mutex> lk(g_taskMtx);
-    for (auto& t : g_tasks) {
-        if (t.key != destPath) continue;
-        t.state = st;
-        t.err = err;
-        if (st == TS_DONE && t.total > 0) t.got = t.total;
-        if (st == TS_DONE) t.speed = 0;
-        return;
+static void TaskFinish(const std::string& destPath, TaskState st) {
+    {
+        std::lock_guard<std::mutex> lk(g_taskMtx);
+        for (auto& t : g_tasks) {
+            if (t.key != destPath) continue;
+            t.state = st;
+            if (st == TS_DONE && t.total > 0) t.got = t.total;
+            if (st == TS_DONE) t.speed = 0;
+            break;
+        }
     }
+    TaskRefreshCounters();
 }
 
 static void TaskSetState(const std::string& destPath, TaskState st) {
@@ -527,7 +547,7 @@ void         RefreshDirCands();
 bool         BuildLaunchPlan(const std::string& versionId, LaunchPlan& plan, std::string& error);
 
 // 启动（在工作线程里调用）
-void         InstallVersionThread(std::string id, std::string url);  // 安装版本
+void         InstallVersionThread(std::string id, std::string url, std::string instName = "");  // 安装版本
 static std::string CfApiKeyDecrypt();   // 前置声明（定义在后面）
 void         FetchManifestThread();                                  // 拉取版本清单
 void         FetchLoaderVersThread(int kind, int gen);               // 拉取加载器版本
@@ -707,6 +727,10 @@ inline std::string utf8_ellipsize(const std::string& s, int pt, int maxW) {
     return out.empty() ? "" : (out + "...");
 }
 
+// ★ 安全转换：Fl_Input::value() 等可能返回 nullptr，
+//   直接用它构造 std::string 会抛 std::logic_error 把进程带崩。
+inline std::string safe_str(const char* s) { return s ? std::string(s) : std::string(); }
+
 // 单行文字：垂直居中；宽度够就整行画，不够就按完整字符截断
 inline void draw_text(int x, int y, int w, int h, const char* s, Fl_Color c, int pt = 15) {
     if (!s || !*s || w <= 0 || h <= 0) return;
@@ -719,7 +743,6 @@ inline void draw_text(int x, int y, int w, int h, const char* s, Fl_Color c, int
     int by = y + (h + fl_height()) / 2 - fl_descent();
     fl_draw(out.c_str(), x, by);
 }
-
 inline void draw_text(int x, int y, int w, int h, const std::string& s, Fl_Color c, int pt = 15) {
     draw_text(x, y, w, h, s.c_str(), c, pt);
 }
@@ -1718,6 +1741,7 @@ std::string g_dataDir;
 std::string g_cfgPath;
 
 std::vector<std::string> g_versions;
+std::mutex              g_versionsMtx;   // ★ 保护 g_versions：后台 ScanVersions 会整体替换它
 int         g_selVersion = -1;
 Page        g_page = PAGE_LAUNCH;
 std::atomic<bool> g_launching{ false };
@@ -1806,7 +1830,7 @@ std::string ExtractEmbeddedAuthlib();
 std::string DetectAuthlib();
 std::string OfflineUUID(const std::string& name);
 void Log(const std::string& s);
-void InstallModrinthModThread(std::string slug, std::string mcVer, std::string loaderTag, std::string targetVer);
+void InstallModrinthModThread(std::string slug, std::string mcVer, std::string loaderTag, std::string targetVer, std::string wantVer = "");
 
 // 等游戏窗口
 struct WinWaitCtx { DWORD pid; bool found; };
@@ -1823,8 +1847,8 @@ static ULONG_PTR g_gpToken = 0;
 static bool      g_gpOk = false;
 
 // 自动更新状态
-#define APP_TAG     L"v1.5.0-rc3"      // 用于更新检查比对（GitHub tag）
-#define APP_VER_STR "1.5.0 RC 3"       // 界面显示用
+#define APP_TAG     L"v1.0.0"      // 用于更新检查比对（GitHub tag）
+#define APP_VER_STR "1.0.0"       // 界面显示用
 static std::wstring        g_newTag;
 static std::string         g_newUrl;
 static std::string         g_updaterUrl;   // Updater.exe 的下载地址（从 Release 资产取）
@@ -2056,8 +2080,7 @@ static void LogWorkerLoop() {
     }
 }
 
-void Log(const std::string& s) {
-    SYSTEMTIME st; GetLocalTime(&st);
+void Log(const std::string& s) {    SYSTEMTIME st; GetLocalTime(&st);
     char ts[24] = {0};
     snprintf(ts, sizeof(ts), "%02d:%02d:%02d ", st.wHour, st.wMinute, st.wSecond);
 
@@ -2073,6 +2096,116 @@ void Log(const std::string& s) {
     if (!g_logWorker.exchange(true)) {
         std::thread([]() { LogWorkerLoop(); }).detach();
     }
+}
+
+// ---------------- 崩溃诊断 ----------------
+// 未捕获的 C++ 异常（如 std::string(nullptr)）会调用 std::terminate，
+// 默认直接静默退出，什么线索都不留。这里接管 terminate 和 SEH，
+// 把异常类型/消息/调用栈写进日志，下次崩溃就有据可查。
+#include <exception>
+#include <typeinfo>
+#include <dbghelp.h>
+
+static void WriteCrashLog(const std::string& msg) {
+    // 崩溃路径不能用普通 Log()（可能正在崩溃中，锁不可靠），直接追加写文件
+    std::string path = g_dataDir + "/crash.log";
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "ab") == 0 && f) {
+        SYSTEMTIME st; GetLocalTime(&st);
+        char ts[32] = {0};
+        snprintf(ts, sizeof(ts), "[%04d-%02d-%02d %02d:%02d:%02d] ",
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        fwrite(ts, 1, strlen(ts), f);
+        fwrite(msg.data(), 1, msg.size(), f);
+        fwrite("\n", 1, 1, f);
+        fclose(f);
+    }
+}
+
+// 把崩溃地址翻译成「模块名+偏移」，这样日志里能直接看出崩在哪个 DLL
+static std::string DescribeAddr(void* p);
+
+// 把当前调用栈符号化，写入崩溃日志（地址 + 模块+偏移）
+static void WriteCrashStack(void* const* frames, int n) {
+    std::string out = "  stack:\n";
+    for (int i = 0; i < n; ++i) {
+        char line[560];
+        DWORD64 addr = (DWORD64)(uintptr_t)frames[i];
+        snprintf(line, sizeof(line), "    #%d 0x%016llX %s\n", i,
+                 (unsigned long long)addr, DescribeAddr(frames[i]).c_str());
+        out += line;
+    }
+    WriteCrashLog(out);
+}
+
+static void TerminateHandler() {
+    std::string msg = "std::terminate 被调用";
+    try {
+        std::exception_ptr ep = std::current_exception();
+        if (ep) {
+            try { std::rethrow_exception(ep); }
+            catch (const std::exception& e) {
+                msg += " | what(): ";
+                msg += e.what() ? e.what() : "(null)";
+            }
+            catch (...) { msg += " | 非 std::exception 异常"; }
+        } else {
+            msg += " | 没有活跃异常（通常是 terminate 被显式调用）";
+        }
+    } catch (...) {}
+    WriteCrashLog(msg);
+
+    // 尝试抓调用栈（CaptureStackBackTrace 不需要符号服务）
+    void* frames[24];
+    int n = (int)CaptureStackBackTrace(0, 24, frames, nullptr);
+    WriteCrashStack(frames, n);
+
+    // 写完日志后立刻退出（避免再跑到别的崩溃点）
+    ExitProcess(3);
+}
+
+// 把崩溃地址翻译成「模块名+偏移」，这样日志里能直接看出崩在哪个 DLL
+static std::string DescribeAddr(void* p) {
+    HMODULE hmod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)p, &hmod) && hmod) {
+        char path[MAX_PATH] = {0};
+        GetModuleFileNameA(hmod, path, MAX_PATH);
+        const char* base = strrchr(path, '\\');
+        base = base ? base + 1 : path;
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s+0x%llX", base,
+                 (unsigned long long)((uintptr_t)p - (uintptr_t)hmod));
+        return buf;
+    }
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%016llX", (unsigned long long)(uintptr_t)p);
+    return buf;
+}
+
+static LONG WINAPI UnhandledFilter(PEXCEPTION_POINTERS ep) {
+    if (ep && ep->ExceptionRecord) {
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+                 "SEH 异常 code=0x%08X addr=%016llX (%s)",
+                 (unsigned)ep->ExceptionRecord->ExceptionCode,
+                 (unsigned long long)(uintptr_t)ep->ExceptionRecord->ExceptionAddress,
+                 DescribeAddr(ep->ExceptionRecord->ExceptionAddress).c_str());
+        WriteCrashLog(buf);
+        // ★ 把异常发生时的调用栈也写进 crash.log（只写模块+偏移，不需要符号）
+        void* frames[32];
+        int n = 0;
+        frames[n++] = (void*)(uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+        n += (int)CaptureStackBackTrace(0, 31, frames + n, nullptr);
+        if (n > 0) WriteCrashStack(frames, n);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static void installCrashHandlers() {
+    std::set_terminate(TerminateHandler);
+    SetUnhandledExceptionFilter(UnhandledFilter);
 }
 
 // 退出前把队列里剩下的日志写完（最多等 500ms）
@@ -2216,9 +2349,22 @@ void LoadConfig() {
     g_cfg.javaPath       = j.value("javaPath", std::string());
     g_cfg.maxMemMB       = j.value("maxMemMB", 4096);
     g_cfg.playerName     = j.value("playerName", std::string("Steve"));
-    // 账户列表为空则用当前单账号迁移（此时 playerName 已读入）
+    // ★ auth 镜像字段必须先读！下面「accounts 为空时迁移单账号」要用到它，
+    //   原来放在迁移之后，导致迁移出来的账号类型/名字/token 全是默认值，
+    //   结果用户页列表和启动页显示的账号对不上
+    g_cfg.authType       = j.value("authType", std::string("offline"));
+    g_cfg.authServer     = j.value("authServer", std::string());
+    g_cfg.authToken      = j.value("authToken", std::string());
+    g_cfg.authClientToken= j.value("authClientToken", std::string());
+    g_cfg.authName       = j.value("authName", std::string());
+    g_cfg.authUuid       = j.value("authUuid", std::string());
+    g_cfg.authlibPath    = j.value("authlibPath", std::string());
+
+    // 账户列表为空则用当前单账号迁移（此时 auth* 与 playerName 都已就绪）
     if (g_cfg.accounts.empty()) {
-        std::string nm = (g_cfg.authType == "thirdparty") ? g_cfg.authName : g_cfg.playerName;
+        std::string nm = (g_cfg.authType == "thirdparty" || g_cfg.authType == "microsoft")
+                         ? g_cfg.authName : g_cfg.playerName;
+        if (nm.empty()) nm = g_cfg.authName;
         if (!nm.empty()) {
             Account a;
             a.type = g_cfg.authType.empty() ? "offline" : g_cfg.authType;
@@ -2227,17 +2373,35 @@ void LoadConfig() {
             a.token = g_cfg.authToken;
             a.uuid = g_cfg.authUuid;
             a.skin = g_cfg.skinPath;
+            a.clientToken = g_cfg.authClientToken;
             g_cfg.accounts.push_back(a);
             g_cfg.activeAcc = 0;
         }
     }
-        g_cfg.authType       = j.value("authType", std::string("offline"));
-        g_cfg.authServer     = j.value("authServer", std::string());
-        g_cfg.authToken      = j.value("authToken", std::string());
-        g_cfg.authClientToken= j.value("authClientToken", std::string());
-        g_cfg.authName       = j.value("authName", std::string());
-        g_cfg.authUuid       = j.value("authUuid", std::string());
-        g_cfg.authlibPath    = j.value("authlibPath", std::string());
+    // ★ 兜底：activeAcc 指向的账号必须和 auth* 一致，否则启动页和用户页会各说各话
+    if (g_cfg.activeAcc < 0 || g_cfg.activeAcc >= (int)g_cfg.accounts.size()) {
+        g_cfg.activeAcc = g_cfg.accounts.empty() ? -1 : 0;
+    }
+    if (g_cfg.activeAcc >= 0 && !g_cfg.authName.empty()) {
+        const Account& a = g_cfg.accounts[g_cfg.activeAcc];
+        if (a.name != g_cfg.authName) {
+            // 优先找名字匹配的那条；找不到就把当前 auth* 同步进列表条目
+            int found = -1;
+            for (int i = 0; i < (int)g_cfg.accounts.size(); ++i)
+                if (g_cfg.accounts[i].name == g_cfg.authName) { found = i; break; }
+            if (found >= 0) {
+                g_cfg.activeAcc = found;
+            } else {
+                Account& cur = g_cfg.accounts[g_cfg.activeAcc];
+                cur.type   = g_cfg.authType;
+                cur.name   = g_cfg.authName;
+                cur.server = g_cfg.authServer;
+                cur.token  = g_cfg.authToken;
+                cur.uuid   = g_cfg.authUuid;
+                cur.clientToken = g_cfg.authClientToken;
+            }
+        }
+    }
     } catch (...) {}
 }
 
@@ -2317,8 +2481,11 @@ std::string DetectAuthlib() {
 void ScanVersions() {
     std::vector<std::string> found;
     std::string curSel;
-    if (g_selVersion >= 0 && g_selVersion < (int)g_versions.size())
-        curSel = g_versions[g_selVersion];
+    {
+        std::lock_guard<std::mutex> lk(g_versionsMtx);
+        if (g_selVersion >= 0 && g_selVersion < (int)g_versions.size())
+            curSel = g_versions[g_selVersion];
+    }
 
     if (!g_cfg.gameDir.empty()) {
         fs::path verDir = GameDirPath() / L"versions";
@@ -2336,15 +2503,20 @@ void ScanVersions() {
     }
     std::sort(found.begin(), found.end(), std::greater<std::string>());
 
-    g_versions = std::move(found);
-    if (g_versions.empty()) {
+    {
+        std::lock_guard<std::mutex> lk(g_versionsMtx);
+        g_versions = std::move(found);
+    }
+    { std::lock_guard<std::mutex> lk(g_versionsMtx);
+      if (g_versions.empty()) {
         g_selVersion = -1;
-    } else {
+      } else {
         int keep = -1;
         if (!curSel.empty())
             for (int i = 0; i < (int)g_versions.size(); ++i)
                 if (g_versions[i] == curSel) { keep = i; break; }
         g_selVersion = (keep >= 0) ? keep : 0;
+      }
     }
     // 不清 g_listScroll：后台扫描会周期性触发，清零会让列表自己跳回顶部
 }
@@ -2788,7 +2960,7 @@ bool DownloadFile(const std::string& url, const fs::path& dest, std::string& err
     };
 
     auto fail = [&](const std::string& msg) -> bool {
-        TaskFinish(key, g_dlCancel.load() ? TS_CANCELED : TS_FAILED, msg);
+        TaskFinish(key, g_dlCancel.load() ? TS_CANCELED : TS_FAILED);
         err = msg;
         return false;
     };
@@ -3022,7 +3194,7 @@ void RunDownloads(std::vector<DLTask>& tasks, DownloadStats& st, int threads) {
                         err = "SHA1 不匹配（期望 " + expP +
                               "…，实际 " + gotP + "…）";
                         std::error_code re; fs::remove(tasks[idx].dest, re);
-                        TaskFinish(WToU8(tasks[idx].dest.wstring()), TS_FAILED, err);
+                        TaskFinish(WToU8(tasks[idx].dest.wstring()), TS_FAILED);
                     }
                 }
                 if (okDl) {
@@ -3034,7 +3206,7 @@ void RunDownloads(std::vector<DLTask>& tasks, DownloadStats& st, int threads) {
                     std::lock_guard<std::mutex> lk(logMu);
                     Log("[失败] " + tasks[idx].label + " : " + err);
                     TaskFinish(WToU8(tasks[idx].dest.wstring()),
-                               g_dlCancel.load() ? TS_CANCELED : TS_FAILED, err);
+                               g_dlCancel.load() ? TS_CANCELED : TS_FAILED);
                 }
                 g_progCur = finishedCount.load();   // 单一原子量，避免读到半新半旧
                 TaskRefreshCounters();
@@ -4106,37 +4278,8 @@ std::string PickJavaFor(int need) {
 }
 
 // ---------------- FetchManifestThread ----------------
-// ---------------- 内置版本清单（断网/首次启动也能立刻显示）----------------
-// 只含常用正式版，用鼠标坐标点击后仍会走网络拿完整 JSON
-static const char* kBuiltinVersions[][2] = {
-    { "1.21.11", "2025-12-09" }, { "1.21.10", "2025-10-07" },
-    { "1.21.9",  "2025-09-30" }, { "1.21.8",  "2025-07-17" },
-    { "1.21.7",  "2025-06-30" }, { "1.21.6",  "2025-06-17" },
-    { "1.21.5",  "2025-03-25" }, { "1.21.4",  "2024-12-03" },
-    { "1.21.3",  "2024-10-23" }, { "1.21.1",  "2024-08-08" },
-    { "1.21",    "2024-06-13" }, { "1.20.6",  "2024-04-29" },
-    { "1.20.4",  "2023-12-07" }, { "1.20.1",  "2023-06-12" },
-    { "1.20",    "2023-06-07" }, { "1.19.4",  "2023-03-14" },
-    { "1.19.2",  "2022-08-05" }, { "1.18.2",  "2022-02-28" },
-    { "1.17.1",  "2021-07-06" }, { "1.16.5",  "2021-01-14" },
-    { "1.15.2",  "2020-01-17" }, { "1.14.4",  "2019-07-19" },
-    { "1.13.2",  "2018-10-22" }, { "1.12.2",  "2017-09-18" },
-    { "1.11.2",  "2016-12-21" }, { "1.10.2",  "2016-06-23" },
-    { "1.9.4",   "2016-05-10" }, { "1.8.9",   "2015-12-09" },
-    { "1.7.10",  "2014-06-26" },
-};
-
-static void SeedBuiltinVersions(std::vector<McVer>& out) {
-    out.clear();
-    for (auto& kv : kBuiltinVersions) {
-        McVer m;
-        m.id   = kv[0];
-        m.type = "release";
-        m.date = kv[1];
-        // URL 留空：用户点「下载并安装」时会实时解析真实 URL
-        out.push_back(std::move(m));
-    }
-}
+// ---------------- 内置版本清单已移除（一律走网络拉取）----------------
+static void SeedBuiltinVersions(std::vector<McVer>& out) { out.clear(); }
 
 // ---------------- CurseForge API Key（加密存储，防直接反编译）----------------
 // 密文用 XOR + Base64 混淆，明文不在二进制里出现
@@ -4254,10 +4397,33 @@ void FetchManifestThread() {
             if (cur < 68) g_mcVersProg = cur + 1;
         }
     }).detach();
-    for (auto u : kManifestUrls) {
-        data.clear(); err.clear();
-        if (HttpRequest(u, "GET", "", "", data, err) && !data.empty()) { ok = true; break; }
-        if (g_appClosing.load()) { *fetchDone = true; return; }
+    // ★ 并发竞速：两个源同时请求，谁先成功用谁
+    {
+        struct Slot { std::vector<unsigned char> data; std::atomic<int> done{ 0 }; };
+        auto slots = std::make_shared<std::vector<std::shared_ptr<Slot>>>();
+        for (size_t i = 0; i < sizeof(kManifestUrls)/sizeof(kManifestUrls[0]); ++i)
+            slots->push_back(std::make_shared<Slot>());
+        for (size_t i = 0; i < slots->size(); ++i) {
+            auto s = (*slots)[i];
+            std::string u = kManifestUrls[i];
+            std::thread([s, u]() {
+                std::vector<unsigned char> d; std::string e;
+                if (HttpRequest(u, "GET", "", "", d, e) && !d.empty()) {
+                    s->data = std::move(d); s->done = 1;
+                } else s->done = 2;
+            }).detach();
+        }
+        int waited = 0;
+        while (waited < 30000) {
+            for (auto& s : *slots) if (s->done.load() == 1) { data = s->data; ok = true; break; }
+            if (ok) break;
+            if (g_appClosing.load()) { *fetchDone = true; return; }
+            bool allDone = true;
+            for (auto& s : *slots) if (s->done.load() == 0) { allDone = false; break; }
+            if (allDone) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            waited += 20;
+        }
     }
     *fetchDone = true;
     if (ok && !data.empty()) {
@@ -4492,7 +4658,10 @@ bool BuildLaunchPlan(const std::string& versionId, LaunchPlan& plan, std::string
 }
 
 // ---------------- InstallVersionThread ----------------
-void InstallVersionThread(std::string id, std::string url) {
+void InstallVersionThread(std::string id, std::string url, std::string instName) {
+    // instName 非空时，装到 versions/<instName>/（用户自定义文件夹名）
+    if (instName.empty()) instName = id;
+    bool custom = (instName != id);
     g_dlBusy = true;
     g_progState = 1;
     g_progCur = 0;
@@ -4502,25 +4671,46 @@ void InstallVersionThread(std::string id, std::string url) {
     g_progTotal = 1;
     g_progCur = 0;
 
-    fs::path dir = GameDirPath() / L"versions" / fs::u8path(id);
+    fs::path dir = GameDirPath() / L"versions" / fs::u8path(instName);
     std::error_code ec;
     fs::create_directories(dir, ec);
-    fs::path jf = dir / fs::u8path(id + ".json");
+    fs::path jf = dir / fs::u8path(instName + ".json");
+    fs::path jfTmp = dir / fs::u8path(instName + ".json.tmp");
 
     std::string err;
-    if (!DownloadFile(url, jf, err)) {
+    if (!DownloadFile(url, jfTmp, err)) {
         SetStatus(L"下载版本 JSON 失败：" + U8ToW(err));
         if (g_hwnd) PostMessageW(g_hwnd, WM_APP_ERROR, 0, 0);
         return;
     }
 
+    if (!custom) {
+        fs::rename(jfTmp, jf, ec);
+        if (ec) { ec.clear(); fs::copy_file(jfTmp, jf, fs::copy_options::overwrite_existing, ec); fs::remove(jfTmp, ec); }
+    } else {
+        // ★ 自定义名：改写 JSON 的 id / inheritsFrom，让它自己成为独立实例
+        std::string body;
+        { std::ifstream f{ jfTmp, std::ios::binary }; std::stringstream ss; ss << f.rdbuf(); body = ss.str(); }
+        fs::remove(jfTmp, ec);
+        if (body.empty()) {
+            SetStatus(L"版本 JSON 为空");
+            if (g_hwnd) PostMessageW(g_hwnd, WM_APP_ERROR, 0, 0);
+            return;
+        }
+        json j = json::parse(body, nullptr, false);
+        if (!j.is_object()) { SetStatus(L"版本 JSON 解析失败"); if (g_hwnd) PostMessageW(g_hwnd, WM_APP_ERROR, 0, 0); return; }
+        j["id"] = instName;
+        j["inheritsFrom"] = id;   // 继承官方版本（库/资源从原版拿）
+        { std::ofstream f{ jf, std::ios::binary | std::ios::trunc }; f << j.dump(2); }
+    }
+
     SetStatus(L"正在补全文件…");
     DownloadStats st;
-    DownloadMissing(id, st);
+    DownloadMissing(instName, st);
     g_progState = 0;
-    g_dlBusy = false;                      // ★ 移出 if (g_hwnd)
-    SetStatus(L"安装完成：" + U8ToW(id) + L"（下载 " + std::to_wstring(st.downloaded) + L" 个文件）");
-    g_needScanVersions = true;             // ★ 交给 UI 线程扫描
+    g_dlBusy = false;
+    SetStatus(L"安装完成：" + U8ToW(instName) + L"（下载 " + std::to_wstring(st.downloaded) + L" 个文件）");
+    g_needScanVersions = true;
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_DONE, 0, 0);
 }
 
@@ -4775,7 +4965,8 @@ void InstallInstallerThread(std::string mc, bool neo, std::string wantVer) {
 //   loaderTag   "fabric" / "quilt"（用于筛选加载器）
 //   targetVer   目标实例版本名（决定 mods 目录）
 void InstallModrinthModThread(std::string slug, std::string mcVer,
-                              std::string loaderTag, std::string targetVer) {
+                              std::string loaderTag, std::string targetVer,
+                              std::string wantVer) {
     std::string dispName = (slug == "qsl") ? "QSL" : "Fabric API";
     g_dlBusy = true;
     g_dlCancel = false;
@@ -4802,8 +4993,16 @@ void InstallModrinthModThread(std::string slug, std::string mcVer,
         return;
     }
 
-    // 取第一个（Modrinth 按发布时间倒序）
-    const json& v0 = j[0];
+    // ★ 用户在下拉框里指定了配件版本就按它找；否则取第一个（Modrinth 按发布时间倒序）
+    const json* vp = nullptr;
+    if (!wantVer.empty()) {
+        for (auto& x : j) {
+            std::string vn = x.value("version_number", x.value("name", std::string()));
+            if (vn == wantVer) { vp = &x; break; }
+        }
+    }
+    if (!vp) vp = &j[0];
+    const json& v0 = *vp;
     std::string fileUrl, fileName;
     if (v0.contains("files") && v0["files"].is_array() && !v0["files"].empty()) {
         fileUrl  = v0["files"][0].value("url", std::string());
@@ -5553,25 +5752,22 @@ static Fl_RGB_Image* HeadFromDecoded(const std::vector<unsigned char>& rgb,
     int side = 8 * scale;
     unsigned char* out = new unsigned char[side * side * 3];
 
-    auto px = [&](int x, int y, int& r, int& g, int& b) {
-        if (x < 0 || y < 0 || x >= sw || y >= sh) { r = g = b = 0; return; }
+    auto px = [&](int x, int y, int& r, int& g, int& b) -> bool {
+        if (x < 0 || y < 0 || x >= sw || y >= sh) { r = g = b = 0; return false; }
         const unsigned char* p = rgb.data() + ((size_t)y * sw + x) * 3;
         r = p[0]; g = p[1]; b = p[2];
+        return true;
     };
 
+    // 脸部 (8,8)-(16,16)，再叠加帽子/头饰层 (40,8)-(48,16)（64x64 皮肤）
     for (int y = 0; y < 8; ++y)
         for (int x = 0; x < 8; ++x) {
             int r = 0, g = 0, b = 0;
-            px(8 + x, 8 + y, r, g, b);              // 脸部 (8,8)-(16,16)
-
-            // 64x64 皮肤才有头顶层：先把 (40,8) 画上去
-            if (sw >= 64 && sh >= 64) {
-                int r2 = 0, g2 = 0, b2 = 0;
-                px(40 + x, 8 + y, r2, g2, b2);
-                // 近黑色视为「无帽子」（皮肤常用纯黑表示透明区）
-                if (!(r2 < 8 && g2 < 8 && b2 < 8)) { r = r2; g = g2; b = b2; }
+            px(8 + x, 8 + y, r, g, b);
+            if (sh >= 64 && sw >= 64) {
+                int hr = 0, hg = 0, hb = 0;
+                if (px(40 + x, 8 + y, hr, hg, hb) && (hr || hg || hb)) { r = hr; g = hg; b = hb; }
             }
-
             for (int dy = 0; dy < scale; ++dy)
                 for (int dx = 0; dx < scale; ++dx) {
                     int ox = x * scale + dx, oy = y * scale + dy;
@@ -5666,66 +5862,94 @@ static void BuildAvatarFor(const std::string& name, const std::string& uuid,
     std::string cleanUuid;
     for (char ch : uuid) if (ch != '-' && ch != ' ') cleanUuid += ch;
 
-    auto tryUrl = [&](const std::string& u) -> Fl_RGB_Image* {
-        if (u.empty() || g_appClosing.load()) return nullptr;
-        std::vector<unsigned char> data;
-        std::string err;
-        if (!HttpRequest(u, "GET", "", "", data, err)) return nullptr;
+
+    // ★ 每个账号一个独立目录：avatars/<accountKey>/skin.png
+    //   accountKey 优先用 uuid（改名也不会串），没有就退化成名字。
+    //   这样再也不会有「两个账号共用一张皮」或「名字一变头像就丢」的问题。
+    std::string accKey = cleanUuid;
+    if (accKey.empty()) {
+        for (char ch : name) {
+            if (ch == '\\' || ch == '/' || ch == ':' || ch == '*' || ch == '?' ||
+                ch == '"' || ch == '<' || ch == '>' || ch == '|') ch = '_';
+            accKey.push_back(ch);
+        }
+    }
+    auto avatarDir = [&]() -> fs::path {
+        if (g_dataDir.empty()) return fs::path();
+        return fs::u8path(g_dataDir) / L"avatars" / fs::u8path(accKey);
+    };
+    auto avatarPng = [&]() -> fs::path {
+        fs::path d = avatarDir();
+        if (d.empty()) return fs::path();
+        return d / L"skin.png";
+    };
+
+    // 保存这张账号皮肤到自己的目录
+    auto saveAvatar = [&](const std::vector<unsigned char>& data) -> bool {
+        if (g_dataDir.empty() || accKey.empty()) return false;
+        fs::path d = avatarDir();
+        std::error_code ec;
+        fs::create_directories(d, ec);
+        fs::path f = d / L"skin.png";
+        std::ofstream o(f, std::ios::binary | std::ios::trunc);
+        if (!o) return false;
+        o.write((const char*)data.data(), (std::streamsize)data.size());
+        return true;
+    };
+
+    // 直接从这张皮肤 PNG 数据生成头像（不落盘）
+    auto headFromData = [&](const std::vector<unsigned char>& data) -> Fl_RGB_Image* {
         if (data.size() < 100) return nullptr;
         if (!(data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G')) return nullptr;
         int w = 0, h = 0;
         std::vector<unsigned char> rgb;
         if (!DecodePngRGB(data, w, h, rgb)) return nullptr;
         if (w < 64 || h < 32) return nullptr;
-        return HeadFromSkinBytes(data);   // 直接从内存生成头部
+        return HeadFromDecoded(rgb, w, h, 32);
     };
 
-    // 缓存目录：skins/<name>.png 只保存「用户显式设置」的本地皮肤，
-    // 在线拉取的皮肤单独存 remote/<name>.png，避免互相覆盖。
-    auto remoteDir = [&]() -> fs::path {
-        if (g_dataDir.empty()) return fs::path();
-        return fs::u8path(g_dataDir) / L"skins_remote";
-    };
-    auto saveRemote = [&](const std::string& u) -> bool {
-        if (u.empty()) return false;
+    // 下载皮肤 → 存到账号目录 → 生成头像
+    auto fetchAndSave = [&](const std::string& u) -> Fl_RGB_Image* {
+        if (u.empty() || g_appClosing.load()) return nullptr;
         std::vector<unsigned char> data;
         std::string err;
-        if (!HttpRequest(u, "GET", "", "", data, err)) return false;
-        if (data.size() < 100) return false;
-        if (!(data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G')) return false;
-        fs::path d = remoteDir();
-        if (d.empty() || name.empty()) return false;
-        std::error_code ec;
-        fs::create_directories(d, ec);
-        std::ofstream f(d / fs::u8path(name + ".png"), std::ios::binary | std::ios::trunc);
-        if (!f) return false;
-        f.write((const char*)data.data(), (std::streamsize)data.size());
-        return true;
+        if (!HttpRequest(u, "GET", "", "", data, err)) return nullptr;
+        Fl_RGB_Image* img = headFromData(data);
+        if (!img) return nullptr;
+        saveAvatar(data);
+        return img;
     };
 
-    // ---- 按账号类型决定「本地优先」还是「在线优先」----
-    // 用户「手动换过」的皮肤：skins/<name>.png（ApplySkin 写的就是这个）
-    // 注意 remoteDir() 里的不算手动，那是缓存的在线皮。
+    // 读本账号自己的缓存
+    auto tryAvatarCache = [&]() -> Fl_RGB_Image* {
+        fs::path p = avatarPng();
+        if (p.empty() || !FileExists(p)) return nullptr;
+        return HeadFromSkin(WToU8(p.wstring()), 32);
+    };
+
+    auto tryUrl = [&](const std::string& u) -> Fl_RGB_Image* {
+        return fetchAndSave(u);
+    };
+
+    // ---- 用户「手动换过」的皮肤 ----
+    // 只认 skins/<账号名>.png。skinLocal（a.skin）是老版本可能用邮箱命名的旧路径，
+    // 直接信它会把不相关的图当成当前账号的头像，所以这里只作最后兜底。
     auto tryLocalManual = [&]() -> Fl_RGB_Image* {
-        std::vector<fs::path> cands;
-        if (!skinLocal.empty()) cands.push_back(fs::u8path(skinLocal));
-        if (!g_dataDir.empty()) cands.push_back(SkinsDir() / fs::u8path(name + ".png"));
-        for (auto& p : cands) {
-            if (!FileExists(p)) continue;
-            Fl_RGB_Image* img = HeadFromSkin(WToU8(p.wstring()), 32);
-            if (img) return img;
+        if (!g_dataDir.empty() && !name.empty()) {
+            fs::path p = SkinsDir() / fs::u8path(name + ".png");
+            if (FileExists(p)) {
+                Fl_RGB_Image* img = HeadFromSkin(WToU8(p.wstring()), 32);
+                if (img) return img;
+            }
         }
+        // ★ 旧版 skinLocal（可能是邮箱命名的历史路径，内容可能失效）不再作为头像来源，
+        //   否则换了皮肤仍然显示旧图。账号的真实皮肤统一存 avatars/<uuid>/skin.png。
         return nullptr;
     };
 
     auto tryLocal = [&]() -> Fl_RGB_Image* {
         if (Fl_RGB_Image* img = tryLocalManual()) return img;
-        // 在线缓存
-        if (!g_dataDir.empty()) {
-            fs::path cached = remoteDir() / fs::u8path(name + ".png");
-            if (FileExists(cached)) return HeadFromSkin(WToU8(cached.wstring()), 32);
-        }
-        return nullptr;
+        return tryAvatarCache();
     };
 
     // 第三方皮肤站：<server>/sessionserver/session/minecraft/profile/<uuid32>
@@ -5750,34 +5974,37 @@ static void BuildAvatarFor(const std::string& name, const std::string& uuid,
             if (!tj["textures"].contains("SKIN") || !tj["textures"]["SKIN"].is_object())
                 return nullptr;
             std::string skinUrl = tj["textures"]["SKIN"].value("url", std::string());
-            Fl_RGB_Image* img = tryUrl(skinUrl);
-            if (img) saveRemote(skinUrl);   // 缓存，下次断网也能显示
-            return img;
+            return tryUrl(skinUrl);   // tryUrl 内部会存进本账号目录
         }
         return nullptr;
     };
 
     const bool isOffline = (accType == "offline");
 
+    // ============ 来源决策 ============
+    // ★ 关键改动：联网账号（第三方 / 微软）每次启动都重新拉取，
+    //   磁盘缓存只在「拉取失败」时兜底；离线账号永远只读本地。
+    //
+    // 之前的问题：一旦缓存过一张坏图，就再也换不掉，头像永远是错的。
     if (isOffline) {
-        // 离线账号：只认本地，绝不联网（避免拿到别人的皮）
-        if (!head) head = tryLocal();
-    } else {
-        // 第三方 / 微软：用户手动换过就先用手动的，否则走在线
+        // 离线账号：本地手动皮肤 → 本账号缓存 → Steve，绝不联网
         if (!head) head = tryLocalManual();
-    }
+        if (!head) head = tryAvatarCache();
+    } else {
+        // ① 用户手动换过皮肤（skins/<账号名>.png）→ 尊重用户选择
+        head = tryLocalManual();
 
-    // 在线来源（第三方 profile / Mojang-Crafatar）在 head 仍为空时才生效
-    if (!head) {
-        // ③-a 第三方皮肤站（littleskin 等，Yggdrasil 协议）
-        if (!server.empty() && cleanUuid.size() >= 32) head = fetchYggdrasilSkin();
-        // ③-b Mojang / Crafatar（微软正版 UUID；离线账号不会走到这里）
-        if (!head && cleanUuid.size() >= 32) {
-            head = tryUrl("https://crafatar.com/skins/" + cleanUuid);
-            if (!head) head = tryUrl("https://mc-heads.net/skin/" + cleanUuid);
+        // ② 没手动设过：每次都联网拉最新，拉不到才用本账号缓存
+        if (!head) {
+            if (!server.empty() && cleanUuid.size() >= 32)
+                head = fetchYggdrasilSkin();          // 第三方皮肤站
+            if (!head && cleanUuid.size() >= 32) {
+                head = tryUrl("https://crafatar.com/skins/" + cleanUuid);
+                if (!head) head = tryUrl("https://mc-heads.net/skin/" + cleanUuid);
+            }
         }
-        // 在线拿到后落到 remote 缓存，下次断网也显示
-        if (head && !g_dataDir.empty()) { /* 已在各分支内 saveRemote */ }
+        // ③ 联网失败 → 用本账号上次成功的缓存
+        if (!head) head = tryAvatarCache();
     }
 
     // ④ 兜底：Steve（标记为 fallback，不覆盖已有的真实头像）
@@ -5871,15 +6098,22 @@ static bool HasAvatar(const std::string& name) {
     return it != g_avatarCache.end() && it->second.img != nullptr;
 }
 
-// 为所有账号补充头像（后台线程调用一次）
+// 为所有账号补充头像（后台线程调用）
 // ★ 以前一直卡在「本地没有皮肤就 Steve」，现在会先按账号类型在线拉取：
 //   第三方 → 皮肤站 textures API，微软 → Crafatar/mc-heads。
-static void RefreshAllAvatars() {
+//   force=true 时联网账号强制重拉（启动时用），离线账号始终只读本地。
+static void RefreshAllAvatars(bool force = false) {
     int gen = ++g_avatarGen;
     std::vector<std::thread> ths;
     for (auto& a : g_cfg.accounts) {
         if (g_appClosing.load()) break;
-        if (HasAvatar(a.name)) continue;
+        // ★ 强制模式（启动时）：联网账号即使已有头像也重新拉一遍，
+        //   这样在皮肤站换了皮，下次启动就能看到；离线账号只读本地，跳过。
+        if (!force) {
+            if (HasAvatar(a.name)) continue;
+        } else if (a.type == "offline") {
+            if (HasAvatar(a.name)) continue;
+        }
         std::string nm = a.name, uid = a.uuid, sk = a.skin, srv = a.server, ty = a.type;
         ths.emplace_back([nm, uid, sk, srv, ty, gen]() {
             try { std::locale::classic(); } catch (...) {}
@@ -6516,14 +6750,15 @@ static void FetchModVersThread(std::string slug, int gen) {
 }
 
 // ---------------- InstallModVersionThread ----------------
-static void InstallModVersionThread(std::string url, std::string fname) {
+static void InstallModVersionThread(std::string url, std::string fname, std::string targetDir) {
+    // targetDir 为空则装到当前实例 mods 目录（兼容旧调用）
     g_dlBusy = true; g_dlCancel = false; g_dlBytes = 0;
     g_dlTarget = U8ToW(g_modDetailTitle);
     g_progState = 1; g_progTotal = 1; g_progCur = 0;
     SetStatus(L"正在下载模组…");
 
     std::error_code ec;
-    fs::path dir = InstanceModsDir();
+    fs::path dir = targetDir.empty() ? InstanceModsDir() : fs::path(fs::u8path(targetDir));
     fs::create_directories(dir, ec);
     std::string err;
     if (DownloadFile(url, dir / fs::u8path(fname), err)) {
@@ -6534,6 +6769,13 @@ static void InstallModVersionThread(std::string url, std::string fname) {
         SetStatus(L"下载失败：" + U8ToW(err));
     }
     g_dlBusy = false; g_progState = 0;
+    // ★ 退出下载视图：复位全局状态（和 install() 一致）
+    TaskRefreshCounters();
+    g_taskActive = false;
+    g_launching = false;
+    g_dlViewHidden = false;
+    g_taskPaused = false;
+    g_taskBytesPerSec = 0;
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_DONE, 0, 0);
 }
 
@@ -6621,6 +6863,28 @@ static void LoginThread(std::string srv, std::string user, std::string pass) {
 }
 
 // ---------------- PickFolder ----------------
+// ---------------- 资源管理器式文件夹选择（可定位初始目录） ----------------
+static int CALLBACK BrowseInitProc(HWND hwnd, UINT msg, LPARAM /*lp*/, LPARAM lpData) {
+    if (msg == BFFM_INITIALIZED && lpData)
+        SendMessageW(hwnd, BFFM_SETSELECTIONW, TRUE, lpData);
+    return 0;
+}
+static bool PickFolderAt(HWND owner, std::string& out, const std::string& title, const std::string& initDir) {
+    std::wstring winit = U8ToW(initDir);
+    BROWSEINFOW bi{};
+    bi.hwndOwner = owner;
+    bi.lpszTitle = title.empty() ? L"选择文件夹" : U8ToW(title).c_str();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    if (!winit.empty()) { bi.lpfn = BrowseInitProc; bi.lParam = (LPARAM)winit.c_str(); }
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return false;
+    wchar_t path[MAX_PATH] = {0};
+    bool ok = SHGetPathFromIDListW(pidl, path) != 0;
+    CoTaskMemFree(pidl);
+    if (ok) out = WToU8(path);
+    return ok;
+}
+
 static bool PickFolder(HWND owner, std::string& out) {
     BROWSEINFOW bi{};
     bi.hwndOwner = owner;
@@ -6820,12 +7084,13 @@ class RoundButton : public Fl_Button {
 public:
     bool accent_;
     bool hidden_ = false;   // true 时不绘制、不响应
+    bool pageHidden_ = false;   // 整页隐藏标志：FLTK show() 不会把它翻回来
     RoundButton(int X, int Y, int W, int H, const char* L, bool accent = false)
         : Fl_Button(X, Y, W, H, L), accent_(accent) {
         box(FL_NO_BOX);
     }
     void draw() override {
-        if (hidden_) return;
+        if (hidden_ || pageHidden_) return;
         bool hot = (Fl::belowmouse() == this);
         bool on  = active();
         Fl_Color bg;
@@ -6836,7 +7101,7 @@ public:
                          on ? clr_text() : clr_dim(), 15);
     }
     int handle(int e) override {
-        if (hidden_) { if (Fl::focus() == this) Fl::focus(nullptr); return 0; }
+        if (hidden_ || pageHidden_) { if (Fl::focus() == this) Fl::focus(nullptr); return 0; }
         if (e == FL_ENTER || e == FL_LEAVE) { redraw(); return 1; }
         return Fl_Button::handle(e);
     }
@@ -6846,6 +7111,7 @@ public:
 class RoundInput : public Fl_Input {
 public:
     bool hidden_ = false;
+    bool pageHidden_ = false;   // 整页隐藏标志：页面不可见时整页隐藏
 
     RoundInput(int X, int Y, int W, int H) : Fl_Input(X, Y, W, H, nullptr) {
         // ★ 用 FL_FLAT_BOX：FLTK 的内部边距/滚动计算依赖 box 类型，
@@ -6857,9 +7123,16 @@ public:
         textsize(14);
         selection_color(clr_accent());
     }
+    // ★ 必须重写 draw：原来只靠 position(-9999) 移出屏幕，
+    //   但 FLTK 绘制子控件时会用内部坐标，框照样会被画出来
+    //   （所以切到微软登录后，服务器/用户名输入框还留在屏幕上）。
+    void draw() override {
+        if (hidden_ || pageHidden_) return;
+        Fl_Input::draw();
+    }
     // 悬停/聚焦效果：只改背景色，不动绘制逻辑（避免破坏 FLTK 的边距计算）
     int handle(int e) override {
-        if (hidden_) { if (Fl::focus() == this) Fl::focus(nullptr); return 0; }
+        if (hidden_ || pageHidden_) { if (Fl::focus() == this) Fl::focus(nullptr); return 0; }
         if (e == FL_ENTER || e == FL_LEAVE || e == FL_FOCUS || e == FL_UNFOCUS) {
             updateBg();
             redraw();
@@ -7416,11 +7689,21 @@ static PageBase* g_aboutPage = nullptr;
 static void setPageVisible(Fl_Group* pg, bool on) {
     if (!pg) return;
     if (on) {
-        for (int i = 0; i < pg->children(); ++i) pg->child(i)->show();
+        for (int i = 0; i < pg->children(); ++i) {
+            Fl_Widget* c = pg->child(i);
+            if (auto* ri = dynamic_cast<RoundInput*>(c)) ri->pageHidden_ = false;
+            else if (auto* rb = dynamic_cast<RoundButton*>(c)) rb->pageHidden_ = false;
+            else c->show();
+        }
         pg->show();
         if (auto* pb = dynamic_cast<PageBase*>(pg)) pb->onShown();
     } else {
-        for (int i = 0; i < pg->children(); ++i) pg->child(i)->hide();
+        for (int i = 0; i < pg->children(); ++i) {
+            Fl_Widget* c = pg->child(i);
+            if (auto* ri = dynamic_cast<RoundInput*>(c)) ri->pageHidden_ = true;
+            else if (auto* rb = dynamic_cast<RoundButton*>(c)) rb->pageHidden_ = true;
+            else c->hide();
+        }
         pg->hide();
         if (auto* pb = dynamic_cast<PageBase*>(pg)) pb->onHidden();
     }
@@ -7493,6 +7776,8 @@ static const int LP_SIDEBAR = 300;
 //  实例页：每个实例是一张卡片，右侧有「设置」按钮
 //          点设置 → 该实例的设置面板，里面可以管理模组
 
+class PageLaunch;
+static PageLaunch* pageLaunch = nullptr;   // ★ 前置声明（供类内回调用）
 // ============================ 启动页 ============================
 //  左侧导航栏（仿设置页）：启动游戏 / 实例
 //  实例页：卡片直接由 PageLaunch::draw() 绘制，点击由 handle() 处理
@@ -7501,11 +7786,13 @@ static const int LP_SIDEBAR = 300;
 class PageLaunch : public PageBase {
 public:
     int subTab = 0;            // 0=启动游戏 1=实例
-    int detailIdx = -1;        // >=0 表示正在看某个实例的设置
+    std::string detailVid_ = "";               // ★ 正在看哪个实例的详情（用版本ID定位，不用下标）
+    mutable std::recursive_mutex detailMtx_;    // ★ 保护 modsCache_ / pending 状态
     int cardScroll = 0;        // 卡片列表滚动
     std::vector<std::string> modsCache_;
     std::vector<int> modCounts_;            // -1=未统计；索引与 g_versions 对齐
     std::set<int>    modCountPending_;      // 正在后台统计的实例下标
+    std::atomic<long> loadSeq_{0};          // ★ 详情页模组加载的序号，用来作废过期回调
     RoundButton* btnRefresh = nullptr;
 
     static const int CARD_H = 96;
@@ -7519,12 +7806,13 @@ public:
             // ★ 不再同步 ScanVersions()：ReloadVersions() 已经会派后台线程扫描，
             //   原来这里又调一次同步扫描，点「刷新」等于把整盘遍历跑在 UI 线程上。
             ReloadVersions();
-            self->detailIdx = -1;
+            self->detailVid_.clear();
             self->syncVisibility();
             self->cardScroll = 0;
             self->modsCache_.clear();
             self->modCounts_.clear();
             self->modCountPending_.clear();
+            self->kickModCounts();
             self->redraw();
             SetStatus(L"已刷新");
         }, this);
@@ -7543,35 +7831,77 @@ public:
 
     void syncVisibility() {
         // 刷新按钮只在「实例列表」显示，详情页隐藏
-        if (btnRefresh) btnRefresh->hidden_ = (subTab != 1 || detailIdx >= 0);
+        if (btnRefresh) btnRefresh->hidden_ = (subTab != 1 || !detailVid_.empty());
         redraw();
+    }
+
+    // 后台统一统计所有实例的模组数（单线程顺序跑，只读磁盘；结果回到 UI 线程写缓存）
+    struct KickReq {
+        std::vector<int> res;
+        std::atomic<bool> ready{false};
+    };
+    static std::atomic<bool>& kickRunning() { static std::atomic<bool> r{false}; return r; }
+    static void kickPoll(void* u) {
+        auto* rr = (KickReq*)u;
+        if (!rr) return;
+        if (!rr->ready.load(std::memory_order_acquire)) {
+            Fl::repeat_timeout(0.05, kickPoll, rr);
+            return;
+        }
+        kickRunning().store(false);
+        auto* pg = pageLaunch;
+        if (pg) {
+            { std::lock_guard<std::recursive_mutex> lk(pg->detailMtx_);
+              if (pg->modCounts_.size() != rr->res.size())
+                  pg->modCounts_.assign(rr->res.size(), -1);
+              for (size_t i = 0; i < rr->res.size() && i < pg->modCounts_.size(); ++i)
+                  pg->modCounts_[i] = rr->res[i];
+              pg->modCountPending_.clear(); }
+            if (pg->subTab == 1) pg->redraw();
+        }
+        delete rr;
+    }
+    void kickModCounts() {
+        if (kickRunning().exchange(true)) return;
+        std::vector<std::string> vers;
+        { std::lock_guard<std::mutex> lk(g_versionsMtx); vers = g_versions; }
+        auto* req = new KickReq();
+        req->res.assign(vers.size(), -1);
+        std::thread([req, vers]() {
+            for (size_t i = 0; i < vers.size(); ++i)
+                try { req->res[i] = (int)ListModsOf(vers[i]).size(); } catch (...) { req->res[i] = 0; }
+            req->ready.store(true, std::memory_order_release);
+        }).detach();
+        Fl::add_timeout(0.05, kickPoll, req);
     }
 
     void setTab(int i) {
         if (subTab == i) return;
         subTab = i;
-        if (subTab != 1) { detailIdx = -1; cardScroll = 0; }
+        if (subTab != 1) { detailVid_.clear(); modsCache_.clear(); cardScroll = 0; loadSeq_.fetch_add(1); }
+        if (subTab == 1) kickModCounts();
         syncVisibility();
     }
 
     std::string curVersionId() const {
+        std::lock_guard<std::mutex> lk(g_versionsMtx);
         if (g_selVersion >= 0 && g_selVersion < (int)g_versions.size())
             return g_versions[g_selVersion];
         return "";
     }
-
     void refresh() override {
         // ★ 懒加载：modCounts 只在版本数变化时重建（避免每次切页都遍历目录）
-        if (modCounts_.size() != g_versions.size()) {
-            modCounts_.assign(g_versions.size(), -1);   // -1 = 未统计
-            modCountPending_.clear();
-        }
-        // ★ 详情页的模组列表也不在 UI 线程里扫盘：先显示缓存，
-        //   目录内容变化由模组操作（启用/禁用/删除）主动刷新。
-        if (detailIdx < 0) modsCache_.clear();
+        size_t vn = 0;
+        { std::lock_guard<std::mutex> lk(g_versionsMtx); vn = g_versions.size(); }
+        { std::lock_guard<std::recursive_mutex> lk(detailMtx_);
+          if (modCounts_.size() != vn) {
+              modCounts_.assign(vn, -1);   // -1 = 未统计
+              modCountPending_.clear();
+          }
+          if (detailVid_.empty()) modsCache_.clear(); }
+        if (subTab == 1) kickModCounts();
         redraw();
     }
-
     // 取某实例的模组数（-1 表示还没统计）
     // ★ 绝对不能在 draw() 里扫盘：原来每次绘制都对每个实例做一次
     //   ListModsOf()（目录遍历 + 每个文件一次 stat）。实例一多、
@@ -7579,52 +7909,82 @@ public:
     //   取消浮层后立刻重绘就会「界面回来了但卡住不动」。
     //   现在只读缓存，缺的交给后台线程补，回来再重绘。
     int modCountOf(int i) {
+        std::lock_guard<std::recursive_mutex> lk(detailMtx_);
         if (i < 0 || i >= (int)modCounts_.size()) return 0;
-        if (modCounts_[i] < 0) { requestModCount(i); return 0; }
-        return modCounts_[i];
-    }
-
-    // 后台统计模组数（每个实例只统计一次）
-    void requestModCount(int i) {
-        if (i < 0 || i >= (int)g_versions.size() || i >= (int)modCounts_.size()) return;
-        if (modCountPending_.count(i)) return;
-        modCountPending_.insert(i);
-        std::string vid = g_versions[i];
-        std::thread([this, i, vid]() {
-            std::error_code ec;
-            int n = 0;
-            try { n = (int)ListModsOf(vid).size(); } catch (...) { n = 0; }
-            struct R { PageLaunch* self; int idx; int n; };
-            auto* r = new R{ this, i, n };
-            Fl::awake([](void* u) {
-                R* rr = (R*)u;
-                if (rr->self && rr->idx >= 0 && rr->idx < (int)rr->self->modCounts_.size())
-                    rr->self->modCounts_[rr->idx] = rr->n;
-                if (rr->self) { rr->self->modCountPending_.erase(rr->idx); rr->self->redraw(); }
-                delete rr;
-            });
-        }).detach();
+        return modCounts_[i] < 0 ? 0 : modCounts_[i];
     }
 
     // 后台读取某实例的模组列表（详情页用），回来再重绘
-    void loadModsAsync(int i) {
-        if (i < 0 || i >= (int)g_versions.size()) return;
-        std::string vid = g_versions[i];
-        std::thread([this, i, vid]() {
+    // ---------- 详情页状态（用版本ID定位，不保存下标）----------
+    bool detailActive() const { return !detailVid_.empty(); }
+
+    void showDetail(const std::string& vid) {
+        {
+            std::lock_guard<std::recursive_mutex> lk(detailMtx_);
+            detailVid_ = vid;
+            modsCache_ = ListModsSafe(vid);
+        }
+        syncVisibility();   // 隐藏「刷新」按钮
+        loadModsAsync(detailVid_);
+        redraw();
+    }
+
+    void closeDetail() {
+        {
+            std::lock_guard<std::recursive_mutex> lk(detailMtx_);
+            detailVid_.clear();
+            modsCache_.clear();
+        }
+        loadSeq_.fetch_add(1);      // 作废还在跑的后台加载结果
+        syncVisibility();           // 恢复「刷新」按钮
+        redraw();
+    }
+
+    static std::vector<std::string> ListModsSafe(const std::string& vid) {
+        std::vector<std::string> files;
+        try { files = ListModsOf(vid); } catch (...) {}
+        return files;
+    }
+
+    // 后台读取某实例的模组列表（详情页用），回来再重绘
+    // 后台读取某实例的模组列表（详情页用），用 Fl::add_timeout 轮询，不要 Fl::awake
+    struct ModLoadReq {
+        PageLaunch* self = nullptr;
+        long seq = 0;
+        std::string vid;
+        std::vector<std::string> files;
+        std::atomic<bool> ready{false};
+    };
+    static void modLoadPoll(void* u) {
+        auto* rr = (ModLoadReq*)u;
+        if (!rr) return;
+        if (!rr->ready.load(std::memory_order_acquire)) {
+            Fl::repeat_timeout(0.05, modLoadPoll, rr);
+            return;
+        }
+        if (rr->self && rr->seq == rr->self->loadSeq_.load()) {
+            bool ok;
+            {
+                std::lock_guard<std::recursive_mutex> lk(rr->self->detailMtx_);
+                ok = (rr->self->detailVid_ == rr->vid);
+                if (ok) rr->self->modsCache_ = rr->files;
+            }
+            if (ok) rr->self->redraw();
+        }
+        delete rr;
+    }
+    void loadModsAsync(const std::string& vid) {
+        if (vid.empty()) return;
+        long mySeq = ++loadSeq_;
+        auto* r = new ModLoadReq();
+        r->self = this; r->seq = mySeq; r->vid = vid;
+        std::thread([r]() {
             std::vector<std::string> files;
-            try { files = ListModsOf(vid); } catch (...) {}
-            struct R { PageLaunch* self; int idx; std::vector<std::string> files; };
-            auto* r = new R{ this, i, std::move(files) };
-            Fl::awake([](void* u) {
-                R* rr = (R*)u;
-                // 只接受「当前仍停在这个实例详情页」的结果，避免过期数据覆盖
-                if (rr->self && rr->self->detailIdx == rr->idx) {
-                    rr->self->modsCache_ = std::move(rr->files);
-                    rr->self->redraw();
-                }
-                delete rr;
-            });
+            try { files = ListModsOf(r->vid); } catch (...) {}
+            r->files = std::move(files);
+            r->ready.store(true, std::memory_order_release);
         }).detach();
+        Fl::add_timeout(0.05, modLoadPoll, r);
     }
 
     // ---------- 布局 ----------
@@ -7747,23 +8107,26 @@ public:
         int cw = cardW();
         if (cw < 120) cw = 120;
 
-        if (detailIdx >= 0 && detailIdx < (int)g_versions.size()) {
+        std::vector<std::string> vers;
+        { std::lock_guard<std::mutex> lk(g_versionsMtx); vers = g_versions; }
+
+        if (!detailVid_.empty()) {
             drawDetail(cx, cw);
             return;
         }
 
         // ---------- 卡片列表 ----------
         draw_text(cx, y() + 18, 240, 30,
-                  "实例 (" + std::to_string(g_versions.size()) + ")", clr_text(), 15);
+                  "实例 (" + std::to_string(vers.size()) + ")", clr_text(), 15);
 
-        if (g_versions.empty()) {
+        if (vers.empty()) {
             draw_text(cx, y() + 90, cw, 60,
                       "没有找到实例，请检查游戏目录设置", clr_err(), 13);
             return;
         }
 
         fl_push_clip(cx, y() + 52, cw, h() - 60);
-        for (int i = 0; i < (int)g_versions.size(); ++i) {
+        for (int i = 0; i < (int)vers.size(); ++i) {
             int ry = cardY(i);
             if (ry + CARD_H < y() + 52 || ry > y() + h()) continue;
             bool cur = (i == g_selVersion);
@@ -7772,7 +8135,7 @@ public:
                             cur ? clr_card_sel() : clr_card());
             if (cur) fill_round_rect(cx + 3, ry + 14, 3, CARD_H - 30, 0, clr_accent2());
 
-            std::string n = g_versions[i];
+            std::string n = vers[i];
             draw_text(cx + 20, ry + 12, cw - 160, 30, n, clr_text(), 17);
 
             std::string tag = "原版";
@@ -7784,8 +8147,10 @@ public:
 
             // 惰性统计：未统计(-1)时显示「…」，鼠标悬停或滚动到才真正读目录
             int nm = 0;
-            bool known = (i < (int)modCounts_.size() && modCounts_[i] >= 0);
-            if (known) nm = modCounts_[i];
+            bool known = false;
+            { std::lock_guard<std::recursive_mutex> lk(detailMtx_);
+              known = (i < (int)modCounts_.size() && modCounts_[i] >= 0);
+              if (known) nm = modCounts_[i]; }
             draw_text(cx + 20, ry + 62, cw - 160, 20,
                       known ? (std::to_string(nm) + " 个模组") : std::string("检测中…"), clr_dim(), 11);
             // 设置按钮
@@ -7799,7 +8164,7 @@ public:
 
         // ★ 实例卡片滚动条（卡片多时给用户可见提示）
         {
-            int contentH = (int)g_versions.size() * (CARD_H + CARD_GAP);
+            int contentH = 0; { std::lock_guard<std::mutex> lk(g_versionsMtx); contentH = (int)g_versions.size() * (CARD_H + CARD_GAP); }
             int vis = h() - 60;
             if (contentH > vis && vis > 20) {
                 int barH = vis * vis / contentH;
@@ -7815,17 +8180,17 @@ public:
     }
 
     void drawDetail(int cx, int cw) {
-        // ★ 越界兜底：后台 ReloadVersions() 可能瞬间清空 g_versions
-        if (detailIdx < 0 || detailIdx >= (int)g_versions.size()) {
-            detailIdx = -1;
-            syncVisibility();   // ★ 返回列表时恢复「刷新」按钮
-            redraw();
-            return;
+        // 详情页按「版本ID」定位，不再依赖下标，避免后台刷新把下标刷新掉。
+        std::string vid;
+        std::vector<std::string> mods;
+        {
+            std::lock_guard<std::recursive_mutex> lk(detailMtx_);
+            vid = detailVid_;
+            mods = modsCache_;
         }
-        const std::string vid = g_versions[detailIdx];
+        if (vid.empty()) return;
 
         // 标题
-        // 标题（详情页没有刷新按钮，直接用原位）
         draw_text(cx, y() + 14, cw - 110, 34, vid, clr_text(), 20);
 
         // 返回按钮
@@ -7836,47 +8201,44 @@ public:
 
         // 模组数
         draw_text(cx, y() + 56, cw, 22,
-                  "模组 (" + std::to_string(modsCache_.size()) + ")", clr_dim(), 12);
+                  "模组 (" + std::to_string(mods.size()) + ")", clr_dim(), 12);
 
-        if (modsCache_.empty()) {
+        if (mods.empty()) {
             draw_text(cx, y() + 92, cw, 70,
                       "这个实例没有安装模组\n把 .jar 放进该实例的 mods 文件夹后会显示在这里",
                       clr_dim(), 12);
         } else {
-            int my = y() + 84;
+            int my2 = y() + 84;
             const int rowH = 36;
             int maxRows = (h() - 160) / rowH;
             if (maxRows < 1) maxRows = 1;
 
-            for (int i = 0; i < (int)modsCache_.size() && i < maxRows; ++i) {
-                const std::string& f = modsCache_[i];
+            for (int i = 0; i < (int)mods.size() && i < maxRows; ++i) {
+                const std::string& f = mods[i];
                 bool dis = (f.size() > 13 && f.substr(f.size() - 13) == ".jar.disabled");
 
-                fill_round_rect(cx, my, cw, rowH - 4, 6, clr_card());
+                fill_round_rect(cx, my2, cw, rowH - 4, 6, clr_card());
 
-                // 状态点
                 fl_color(dis ? clr_dim() : clr_ok());
-                fl_pie(cx + 8, my + rowH / 2 - 4, 8, 8, 0, 360);
+                fl_pie(cx + 8, my2 + rowH / 2 - 4, 8, 8, 0, 360);
 
-                draw_text(cx + 26, my, cw - 240, rowH - 4, f,   // 给右侧按钮留位
+                draw_text(cx + 26, my2, cw - 240, rowH - 4, f,
                           dis ? clr_dim() : clr_text(), 12);
 
-                // 启用/禁用
                 int tb = cx + cw - 190, tw = 88;
-                bool hotT = inRect(tb, my + 3, tw, rowH - 10, Fl::event_x(), Fl::event_y());
-                fill_round_rect(tb, my + 3, tw, rowH - 10, 5,
+                bool hotT = inRect(tb, my2 + 3, tw, rowH - 10, Fl::event_x(), Fl::event_y());
+                fill_round_rect(tb, my2 + 3, tw, rowH - 10, 5,
                                 hotT ? clr_accent() : clr_accent2());
-                draw_text_center(tb, my + 3, tw, rowH - 10,
+                draw_text_center(tb, my2 + 3, tw, rowH - 10,
                                  dis ? "启用" : "禁用", FL_WHITE, 11);
 
-                // 删除
                 int db = cx + cw - 96, dw = 88;
-                bool hotD = inRect(db, my + 3, dw, rowH - 10, Fl::event_x(), Fl::event_y());
-                fill_round_rect(db, my + 3, dw, rowH - 10, 5,
+                bool hotD = inRect(db, my2 + 3, dw, rowH - 10, Fl::event_x(), Fl::event_y());
+                fill_round_rect(db, my2 + 3, dw, rowH - 10, 5,
                                 hotD ? clr_card() : clr_card_sel());
-                draw_text_center(db, my + 3, dw, rowH - 10, "删除", clr_err(), 11);
+                draw_text_center(db, my2 + 3, dw, rowH - 10, "删除", clr_err(), 11);
 
-                my += rowH;
+                my2 += rowH;
             }
         }
 
@@ -7890,8 +8252,9 @@ public:
         draw_text(cx, my, 80, 24, "账号", clr_dim(), 12);
         draw_text(cx + 80, my, cw - 80, 24, acct, clr_text(), 12);
         draw_text(cx, my + 26, 80, 24, "mods", clr_dim(), 12);
-        draw_text(cx + 80, my + 26, cw - 80, 24,
-                  WToU8(ModsDirOf(vid).wstring()), clr_dim(), 11);
+        std::string mdir;
+        try { mdir = WToU8(ModsDirOf(vid).wstring()); } catch (...) { mdir = "(无法读取)"; }
+        draw_text(cx + 80, my + 26, cw - 80, 24, mdir, clr_dim(), 11);
 
         if (!g_status.empty())
             draw_text(cx, y() + h() - 32, cw - 200, 24, g_status, clr_dim(), 12);
@@ -7930,40 +8293,47 @@ public:
             }
 
             // ---------- 实例页 ----------
+            // ---------- 实例页 ----------
             int cx = cardX(), cw = cardW();
 
-            if (detailIdx >= 0 && detailIdx < (int)g_versions.size()) {
-                // 返回
+            // 详情页：返回 / 模组操作
+            if (!detailVid_.empty()) {
                 if (inRect(cx + cw - 90, y() + 16, 90, 30, mx, my)) {
-                    detailIdx = -1;
-                    modsCache_.clear();
-                    redraw();
+                    closeDetail();
                     return 1;
                 }
-                // 模组按钮
-                const std::string vid = g_versions[detailIdx];
                 int rowH = 36;
                 int maxRows = (h() - 160) / rowH;
                 if (maxRows < 1) maxRows = 1;
-                for (int i = 0; i < (int)modsCache_.size() && i < maxRows; ++i) {
+                std::string vid;
+                std::vector<std::string> mods;
+                {
+                    std::lock_guard<std::recursive_mutex> lk(detailMtx_);
+                    vid = detailVid_;
+                    mods = modsCache_;
+                }
+                if (vid.empty()) { closeDetail(); return 1; }
+                for (int i = 0; i < (int)mods.size() && i < maxRows; ++i) {
                     int ry = y() + 84 + i * rowH;
                     int tb = cx + cw - 190, tw = 88;
                     int db = cx + cw - 96,  dw = 88;
                     if (inRect(tb, ry + 3, tw, rowH - 10, mx, my)) {
-                        std::string fn = modsCache_[i];
+                        std::string fn = mods[i];
                         std::string err;
                         ToggleModIn(vid, fn, err);
                         SetStatus(err.empty() ? (L"已切换：" + U8ToW(fn))
                                                : (L"失败：" + U8ToW(err)));
-                        refresh();
+                        loadModsAsync(vid);
+                        redraw();
                         return 1;
                     }
                     if (inRect(db, ry + 3, dw, rowH - 10, mx, my)) {
-                        std::string fn = modsCache_[i];
+                        std::string fn = mods[i];
                         std::string err;
                         if (DeleteModIn(vid, fn, err)) SetStatus(L"已删除：" + U8ToW(fn));
                         else                           SetStatus(L"删除失败：" + U8ToW(err));
-                        refresh();
+                        loadModsAsync(vid);
+                        redraw();
                         return 1;
                     }
                 }
@@ -7972,7 +8342,9 @@ public:
 
             // 卡片点击：先判「设置」按钮，再判整卡
             if (my >= y() + 52) {
-                for (int i = 0; i < (int)g_versions.size(); ++i) {
+                std::vector<std::string> verSnap;
+                { std::lock_guard<std::mutex> lk(g_versionsMtx); verSnap = g_versions; }
+                for (int i = 0; i < (int)verSnap.size(); ++i) {
                     int ry = cardY(i);
                     if (ry + CARD_H < y() + 52 || ry > y() + h()) continue;
                     if (my < ry || my >= ry + CARD_H) continue;
@@ -7980,17 +8352,14 @@ public:
                     int bx, by, bw, bh;
                     settingsBtnRect(i, bx, by, bw, bh);
                     if (inRect(bx, by, bw, bh, mx, my)) {
-                        detailIdx = i;
-                        syncVisibility();   // ★ 进详情页时隐藏「刷新」按钮
                         g_selVersion = i;
-                        loadModsAsync(i);   // ★ 后台读取模组列表，不阻塞点击
-                        SetStatus(L"打开设置：" + U8ToW(g_versions[i]));
-                        redraw();
+                        showDetail(verSnap[i]);
+                        SetStatus(L"打开设置：" + U8ToW(verSnap[i]));
                         return 1;
                     }
                     if (mx >= cx && mx < cx + cw) {
                         g_selVersion = i;
-                        SetStatus(L"已选择实例：" + U8ToW(g_versions[i]));
+                        SetStatus(L"已选择实例：" + U8ToW(verSnap[i]));
                         redraw();
                         return 1;
                     }
@@ -7999,8 +8368,8 @@ public:
             return 1;
         }
 
-        if (e == FL_MOUSEWHEEL && subTab == 1 && detailIdx < 0) {
-            int maxS = (int)g_versions.size() * (CARD_H + CARD_GAP) - (h() - 60);
+        if (e == FL_MOUSEWHEEL && subTab == 1 && detailVid_.empty()) {
+            int maxS = 0; { std::lock_guard<std::mutex> lk(g_versionsMtx); maxS = (int)g_versions.size() * (CARD_H + CARD_GAP) - (h() - 60); }
             if (maxS < 0) maxS = 0;
             cardScroll += Fl::event_dy() * 40;
             if (cardScroll < 0) cardScroll = 0;
@@ -8122,17 +8491,25 @@ static std::string HttpRace(const std::vector<std::string>& urls, std::string& e
         }).detach();
     }
 
-    // 轮询：任何一个成功立刻返回，不等其他
+    // 轮询：任何一个拿到有效内容就立刻返回
+    // ★ 404 只说明「这个源没有」，不能当成最终结果；要等所有源都失败才算失败
     int elapsed = 0;
-    std::string lastErr;
+    std::string fallbackErr;
     while (elapsed < timeoutMs) {
         for (auto& s : *slots) {
-            if (s->done.load() == 1) {
-                // ★ 通知其他槽位放弃，避免旧请求继续占用网络
+            int d = s->done.load();
+            if (d == 0) continue;
+            if (d == 1 && !s->body.empty()) {
                 for (auto& o : *slots) o->cancel = true;
                 return s->body;
             }
-            if (s->done.load() == 2 && lastErr.empty()) lastErr = s->err;
+            // 失败：记录错误，优先保留非 404 的（信息更有价值）
+            if (d == 2 || (d == 1 && s->body.empty())) {
+                std::string e = s->err.empty() ? "空响应" : s->err;
+                if (fallbackErr.empty() || (fallbackErr.find("404") != std::string::npos
+                                            && e.find("404") == std::string::npos))
+                    fallbackErr = e;
+            }
         }
         bool allDone = true;
         for (auto& s : *slots) if (s->done.load() == 0) { allDone = false; break; }
@@ -8141,7 +8518,7 @@ static std::string HttpRace(const std::vector<std::string>& urls, std::string& e
         elapsed += 20;
     }
     for (auto& o : *slots) o->cancel = true;   // 超时也取消，释放残留请求
-    err = lastErr.empty() ? "网络超时" : lastErr;
+    err = fallbackErr.empty() ? "网络超时" : fallbackErr;
     return std::string();
 }
 
@@ -8176,7 +8553,26 @@ public:
     bool detailLoaded = false;
     std::atomic<int>  detailGen{ 0 };      // 详情加载代号（防旧结果覆盖）
     std::mutex        detailMtx;           // 保护详情字段
-    int loaderSel = 0;                       // 选中的加载器（0=原版）
+    int loaderSel = 0;   // ★ 主加载器：0=原版 1=Fabric 2=Quilt 3=Forge 4=NeoForge
+    int addonSel = -1;   // ★ 配件（可叠加）：-1=无 0=QSL 1=Fabric API
+    // ==== 加载器/配件/版本下拉：绘制与点击共用同一套坐标 ====
+    static const int LBW = 100, LBH = 30, LGAP = 6;   // 主加载器按钮
+    static const int ABW = 100, AGAP = 6;             // 配件按钮
+    int ldrX() const { return x() + 20; }
+    int ldrRow1Y() const { return y() + h() - 232; }        // 第一行
+    int ldrRow2Y() const { return ldrRow1Y() + LBH + 8; }   // 第二行
+    int ldrMainX(int i) const  { return ldrX() + i * (LBW + LGAP); }
+    int ldrAddonX(int i) const { return ldrX() + i * (ABW + AGAP); }
+    // ★ 第二行右侧：加载器版本下拉 + 配件版本下拉 并排，各自独立
+    static const int VW = 170;
+    int ldrVerX() const  { return x() + w() - 40 - VW; }                   // 配件版本下拉（最右）
+    int addonVerX() const { return ldrVerX(); }
+    int ldrVerX2() const { return ldrVerX() - VW - 8; }                    // 加载器版本下拉（左一个）
+    // 输入框放到第三行，避免和版本下拉抢位置
+    int ldrNameX() const { return ldrX(); }
+    int ldrNameY() const { return ldrRow2Y() + LBH + 6; }
+    int ldrNameW() const { return 300; }
+    int ldrVerW() const { return VW; }
     bool loaderDropOpen = false;             // 加载器下拉是否展开
     static const char* kLoaderNames[7];   // 原版/Fabric/Quilt/Forge/NeoForge/QSL/FabricAPI
 
@@ -8190,9 +8586,24 @@ public:
     std::string ldrVersMc;                   // 已拉取对应的 MC 版本
     std::string ldrVersErr;                  // 拉取失败原因
 
+    // ---------- 配件版本自选（QSL / Fabric API，独立于主加载器）----------
+    // ★ 选了配件之后，下拉框原来只显示主加载器的版本，配件版本根本选不了。
+    //   这里给配件单独一套状态：addonVers[] 存该配件的版本，
+    //   addonSel 变了就重新拉，下拉框在有配件时优先显示配件版本。
+    std::vector<std::string> addonVers;
+    int  addonVerSel = -1;
+    bool addonVersLoaded = false;
+    int  addonVersFor = -2;                  // 已拉取对应的配件下标（-2=未拉过）
+    std::string addonVersMc;
+    std::string addonVersErr;
+    bool addonVerOpen = false;
+    int  addonVerScroll = 0;
+
     RoundInput* search = nullptr;
     RoundInput* modSearch = nullptr;   // 模组页搜索框
     RoundButton* btnInstall = nullptr;
+    RoundInput* edInstName = nullptr;   // 实例文件夹名称（详情页可改）
+    std::string instName;               // 当前详情页输入的实例名
 
     static const int ITEM_H = 52;
     static const int ITEM_GAP = 5;
@@ -8220,7 +8631,7 @@ public:
         search = new RoundInput(0, 0, 220, 32);
         search->callback([](Fl_Widget* w, void* d) {
             auto* self = (PageDownload*)d;
-            self->filter = ((Fl_Input*)w)->value();
+            self->filter = safe_str(((Fl_Input*)w)->value());
             self->rebuild();
         }, this);
         addTo(this, search, W - 240, TOOLBAR_Y);
@@ -8229,15 +8640,24 @@ public:
         modSearch = new RoundInput(0, 0, 300, 32);
         modSearch->callback([](Fl_Widget* w, void* d) {
             auto* self = (PageDownload*)d;
-            self->modQuery = ((Fl_Input*)w)->value();
+            self->modQuery = safe_str(((Fl_Input*)w)->value());
         }, this);
         addTo(this, modSearch, CAT_W + 16, TOOLBAR_Y);   // 与 modSearchRect 一致
+
+
+        // ★ 实例文件夹名称（下载前可改）
+        edInstName = new RoundInput(0, 0, 300, 30);
+        addTo(this, edInstName, -9999, -9999);
+        edInstName->hidden_ = true;
+        edInstName->hide();
 
         btnInstall = new RoundButton(0, 0, 150, 42, "下载并安装", true);
         btnInstall->callback([](Fl_Widget*, void* d) { ((PageDownload*)d)->install(); }, this);
         addTo(this, btnInstall, W - 170, H - 60);
 
         end();
+        // ★ 构造完立刻应用一次可见性：避免两个搜索框同时显示（原实现要等第一次 draw 才同步）
+        initSync();
         rebuild();
         syncIfChanged();
     }
@@ -8245,6 +8665,12 @@ public:
     // 切换标签时显示/隐藏对应的搜索框
     // 状态没变就不重排（避免每帧调整控件位置）
     int lastSyncTab_ = -2, lastSyncDetail_ = -3, lastSyncMod_ = -4;
+    bool syncInited_ = false;
+
+    void initSync() {
+        lastSyncTab_ = -2; lastSyncDetail_ = -3; lastSyncMod_ = -4;
+        syncSearchVisible();
+    }
     void syncIfChanged() {
         if (lastSyncTab_ == dlTab && lastSyncDetail_ == detailIdx && lastSyncMod_ == modDetail) return;
         lastSyncTab_ = dlTab;
@@ -8253,32 +8679,55 @@ public:
         syncSearchVisible();
     }
 
+    // lastSyncTab_ / lastSyncDetail_ / lastSyncMod_ 已在上面声明
+
     void syncSearchVisible() {
         if (!search || !modSearch || !btnInstall) return;
-        bool verTab = (dlTab == 0);
-        bool showInstall = (verTab && detailIdx >= 0);
+        // ★ 状态没变就跳过（原实现每帧 resize + redraw → 无限重绘循环，导致卡顿）
+        if (lastSyncTab_ == dlTab && lastSyncDetail_ == detailIdx && lastSyncMod_ == modDetail)
+            return;
+        lastSyncTab_    = dlTab;
+        lastSyncDetail_ = detailIdx;
+        lastSyncMod_    = modDetail;
 
-        // 版本详情页也要隐藏搜索框（否则盖住「返回」按钮）
-        bool verList = (verTab && detailIdx < 0 && modDetail < 0);
-        search->hidden_ = !verList;
-        modSearch->hidden_ = !(verTab == false && modDetail < 0);
-        btnInstall->hidden_ = !showInstall;
+        bool verTab    = (dlTab == 0);
+        bool verDetail = (verTab && detailIdx >= 0);
+        bool verList   = (verTab && detailIdx < 0 && modDetail < 0);
+        bool modList   = (!verTab && modDetail < 0);
 
-        // 版本页搜索框：右上角（筛选框左边留空，不重叠）
-        if (verList) {
-            search->resize(x() + w() - 250, y() + TOOLBAR_Y, 230, 32);
-            modSearch->resize(-9999, -9999, 240, 32);
-        } else {
-            // 模组页搜索框：和工具栏同一坐标
+        search->hidden_    = !verList;
+        modSearch->hidden_ = !modList;
+        btnInstall->hidden_ = !verDetail;
+
+        if (verList) search->resize(x() + w() - 250, y() + TOOLBAR_Y, 230, 32);
+        else         search->resize(-9999, -9999, 230, 32);
+
+        if (modList) {
             int tBtnX, tBoxX, tSrcX, tBoxW;
             modToolbar(tBtnX, tBoxX, tSrcX, tBoxW);
             modSearch->resize(tBoxX, y() + TOOLBAR_Y, tBoxW, 32);
-            search->resize(-9999, -9999, 230, 32);
+        } else {
+            modSearch->resize(-9999, -9999, 240, 32);
         }
-        if (showInstall) btnInstall->resize(x() + w() - 170, y() + h() - 60, 150, 42);
-        else             btnInstall->resize(-9999, -9999, 150, 42);
 
-        redraw();
+        if (verDetail) btnInstall->resize(x() + w() - 170, y() + h() - 60, 150, 42);
+        else           btnInstall->resize(-9999, -9999, 150, 42);
+
+        // ★ 实例名输入框：只在版本详情页显示（第二行，配件右侧、版本下拉左边）
+        if (edInstName) {
+            if (verDetail) {
+                edInstName->hidden_ = false;
+                edInstName->show();
+                int bx = ldrNameX(), bw = ldrNameW();
+                if (bw < 80) bw = 80;
+                edInstName->resize(bx, ldrNameY(), bw, LBH);
+            } else {
+                edInstName->hidden_ = true;
+                edInstName->hide();
+                edInstName->resize(-9999, -9999, 200, LBH);
+            }
+        }
+        // 不在这里 redraw()：本函数在 draw() 中被调用
     }
 
     void resize(int X, int Y, int W, int H) override {
@@ -8308,6 +8757,7 @@ public:
                 case 0: pass = rel;  break;
                 case 1: pass = snap; break;
                 case 2: pass = old;  break;
+                case 3: pass = IsAprilFools(v); break;  // ★ 愚人节版本
                 default: pass = true; break;
             }
             if (!pass) continue;
@@ -8341,12 +8791,33 @@ public:
         dId = dType = dDate = dUrl = dMcVer = dJavaVer = dLoader = "";
         dSizeAssets = 0; dLibCount = 0; dFileCount = 0;
 
+        // ★ 换版本时清掉配件版本缓存（配件的可用版本是跟 MC 版本绑定的）
+        addonVers.clear();
+        addonVerSel = -1;
+        addonVersLoaded = false;
+        addonVersFor = -2;
+        addonVersMc.clear();
+        addonVersErr.clear();
+        addonVerOpen = false;
+        addonVerScroll = 0;
+        ldrVerOpen = false;
+
         if (idx >= 0 && idx < (int)g_dlView.size()) {
             std::vector<McVer> all;
             snapshot(all);
             int gi = g_dlView[idx];
             if (gi >= 0 && gi < (int)all.size()) {
                 dId = all[gi].id;
+
+            // ★ 实例名默认 = 版本号（用户可改）
+            instName = all[gi].id;
+            if (edInstName) {
+                edInstName->value(instName.c_str());
+                edInstName->callback([](Fl_Widget* w, void* d) {
+                    ((PageDownload*)d)->instName = safe_str(((Fl_Input*)w)->value());
+                }, this);
+            }
+            lastSyncDetail_ = -3;   // 强制重新布局
                 dType = all[gi].type;
                 dDate = all[gi].date;
                 dUrl = all[gi].url;
@@ -8417,12 +8888,19 @@ public:
     static int               ldrResultKind;
     static std::atomic<int>  ldrResultReady;
 
-    void loadLoaderVersions() {
-        if (loaderSel <= 0) return;   // 原版没有版本可选
-        if (ldrVersLoaded && ldrVersFor == loaderSel && ldrVersMc == dId) return;
+    // ★ 统一入口：fromAddon=false 手主加载器版本，true 拉配件版本。
+    //   kind 取值：主加载器 1..4；配件 5=QSL 6=Fabric API
+    void loadLoaderVersions(bool fromAddon = false, int addonKind = -1) {
+        if (!fromAddon) {
+            if (loaderSel <= 0) return;   // 原版没有版本可选
+            if (ldrVersLoaded && ldrVersFor == loaderSel && ldrVersMc == dId) return;
+        } else {
+            if (addonKind < 0) return;
+            if (addonVersLoaded && addonVersFor == addonKind && addonVersMc == dId) return;
+        }
 
         std::string mc = dId;
-        int kind = loaderSel;
+        int kind = fromAddon ? (addonKind == 0 ? 5 : 6) : loaderSel;
 
         // ★ ① 缓存优先：命中就立刻显示（0ms），后台再静默刷新
         std::vector<std::string> cached;
@@ -8430,12 +8908,21 @@ public:
         bool hit = LoaderCacheGet(kind, mc, cached, stale);
 
         if (hit) {
-            ldrVers    = cached;
-            ldrVersErr.clear();
-            ldrSel     = 0;
-            ldrVersLoaded = true;
-            ldrVersFor = kind;
-            ldrVersMc  = mc;
+            if (!fromAddon) {
+                ldrVers    = cached;
+                ldrVersErr.clear();
+                ldrSel     = 0;
+                ldrVersLoaded = true;
+                ldrVersFor = kind;
+                ldrVersMc  = mc;
+            } else {
+                addonVers    = cached;
+                addonVersErr.clear();
+                addonVerSel  = 0;
+                addonVersLoaded = true;
+                addonVersFor = addonKind;
+                addonVersMc  = mc;
+            }
             redraw();
             if (!stale) return;   // 24h 内的缓存直接用，不打扰
             // 过期缓存：继续用，但后台悄悄更新（不显示「正在获取」）
@@ -8445,13 +8932,23 @@ public:
         if (ldrBusy[kind].exchange(1) == 1) return;   // 同 kind 不重复拉
 
         if (!hit) {
-            ldrVers.clear();
-            ldrSel = -1;
-            ldrVerScroll = 0;
-            ldrVersErr = "正在获取加载器版本…";
-            ldrVersLoaded = true;
-            ldrVersFor = kind;
-            ldrVersMc  = mc;
+            if (!fromAddon) {
+                ldrVers.clear();
+                ldrSel = -1;
+                ldrVerScroll = 0;
+                ldrVersErr = "正在获取加载器版本…";
+                ldrVersLoaded = true;
+                ldrVersFor = kind;
+                ldrVersMc  = mc;
+            } else {
+                addonVers.clear();
+                addonVerSel = -1;
+                addonVerScroll = 0;
+                addonVersErr = "正在获取配件版本…";
+                addonVersLoaded = true;
+                addonVersFor = addonKind;
+                addonVersMc  = mc;
+            }
             redraw();
         }
 
@@ -8463,14 +8960,16 @@ public:
             std::vector<std::string> urls;
             switch (kind) {
                 case 1:
-                    urls.push_back("https://bmclapi2.bangbang93.com/fabric-meta/v2/versions/loader/" + mc);
+                    // ★ 官方源优先：镜像对刚发布的新版本常常 404/未同步
                     urls.push_back("https://meta.fabricmc.net/v2/versions/loader/" + mc);
+                    urls.push_back("https://bmclapi2.bangbang93.com/fabric-meta/v2/versions/loader/" + mc);
                     break;
                 case 2:
-                    urls.push_back("https://bmclapi2.bangbang93.com/quilt-meta/v3/versions/loader/" + mc);
                     urls.push_back("https://meta.quiltmc.org/v3/versions/loader/" + mc);
+                    urls.push_back("https://bmclapi2.bangbang93.com/quilt-meta/v3/versions/loader/" + mc);
                     break;
                 case 3:
+                    urls.push_back("https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json");
                     urls.push_back("https://bmclapi2.bangbang93.com/forge/minecraft/" + mc);
                     break;
                 case 4:
@@ -8547,9 +9046,22 @@ public:
         }
         // ★ 只清对应 kind 的 busy（旧加载器结果不影响新的）
         if (kind >= 0 && kind < 7) ldrBusy[kind] = 0;
-        ldrVers    = vers;
-        ldrVersErr = e;
-        if (!vers.empty()) ldrSel = 0;
+        // ★ kind 5/6 = 配件（QSL / Fabric API），写到 addonVers 而不是 ldrVers
+        if (kind == 5 || kind == 6) {
+            int ak = (kind == 5) ? 0 : 1;
+            // 结果过期（用户已经切到别的配件/关掉配件）就丢掉
+            if (addonSel == ak) {
+                addonVers    = vers;
+                addonVersErr = e;
+                addonVersFor = ak;
+                addonVersMc  = dId;
+                if (!vers.empty()) addonVerSel = 0;
+            }
+        } else {
+            ldrVers    = vers;
+            ldrVersErr = e;
+            if (!vers.empty()) ldrSel = 0;
+        }
         redraw();
     }
 
@@ -8557,6 +9069,11 @@ public:
     // 当前选中的加载器版本（空 = 让后端自动选最新）
     std::string selectedLoaderVersion() const {
         if (ldrSel >= 0 && ldrSel < (int)ldrVers.size()) return ldrVers[ldrSel];
+        return "";
+    }
+    // 当前选中的配件版本（空 = 自动最新）
+    std::string selectedAddonVersion() const {
+        if (addonVerSel >= 0 && addonVerSel < (int)addonVers.size()) return addonVers[addonVerSel];
         return "";
     }
 
@@ -8577,46 +9094,105 @@ public:
         }
 
         // 加载器（0=原版 1=Fabric 2=Quilt 3=Forge 4=NeoForge 5=QSL 6=FabricAPI）
+        // ★ 主加载器（0-4）+ 配件（-1=无 0=QSL 1=FabricAPI）
         const int loader = loaderSel;
-        const std::string lv = selectedLoaderVersion();   // 用户选的版本，空=自动最新
-        std::string label = mcId;
-        if (loader > 0) {
-            label += " + " + std::string(kLoaderNames[loader]);
-            if (!lv.empty()) label += " " + lv;
+        const int addon  = addonSel;
+        const std::string lv = selectedLoaderVersion();
+        // ★ 配件版本（QSL / Fabric API），空 = 自动最新
+        const std::string av = selectedAddonVersion();
+        // ★ 自定义实例名（用户可在详情页改文件夹名）
+        std::string iname = instName;
+        if (iname.empty()) iname = mcId;
+        // ★ 净化：去掉 Windows 非法文件名字符和首尾空白，防止 fs::u8path 失败
+        {
+            std::string s2; s2.reserve(iname.size());
+            for (char ch : iname) {
+                if (ch == '\\' || ch == '/' || ch == ':' || ch == '*' || ch == '?'
+                    || ch == '"' || ch == '<' || ch == '>' || ch == '|') continue;
+                if ((unsigned char)ch < 0x20) continue;
+                s2.push_back(ch);
+            }
+            while (!s2.empty() && (s2.back() == ' ' || s2.back() == '.')) s2.pop_back();
+            size_t b = 0; while (b < s2.size() && s2[b] == ' ') ++b;
+            s2 = s2.substr(b);
+            if (s2.empty() || s2 == "." || s2 == "..") s2 = mcId;
+            if (s2.size() > 64) {
+                size_t cut = 64;
+                while (cut > 0 && ((unsigned char)s2[cut] & 0xC0) == 0x80) --cut;
+                s2 = s2.substr(0, cut);
+            }
+            iname = s2;
         }
 
-        // 重置进度，让进度条从 0 开始
-        g_progCur = 0;
-        g_progTotal = 0;
-        g_dlBytes = 0;
+        // ★ 配件需要专门的加载器实体时，用带后缀的独立实例名
+        std::string addonInst = iname;
+        if (addon == 0 && loader != 2) addonInst = iname + "-Quilt";
+        else if (addon == 1 && loader != 1) addonInst = iname + "-Fabric";
+        std::string label = mcId;
+        if (loader > 0) label += " + " + std::string(kLoaderNames[loader]);
+        if (addon == 0)  label += " + QSL";
+        if (addon == 1)  label += " + Fabric API";
+
+        g_progCur = 0; g_progTotal = 0; g_dlBytes = 0;
         g_dlTarget = U8ToW(label);
-        // ★ 不弹启动浮层：下载进度由下载页自己显示
         g_launching = true;
-        g_launching = true;
-        // ★ 重置取消/暂停标志（上一轮取消留下的 true 会让本次立即中止）
         g_dlCancel = false;
         g_dlViewHidden = false;
         g_taskPaused = false;
         g_taskBytesPerSec = 0;
 
-        std::thread([mcId, mcUrl, loader, lv]() {
+        std::thread([mcId, mcUrl, loader, addon, lv, av, iname, addonInst]() {
+            // ---- ① 主加载器 ----
             switch (loader) {
-            case 0: InstallVersionThread(mcId, mcUrl); break;              // 原版
-            case 1: InstallMetaLoaderThread(mcId, false, lv); break;       // Fabric
-            case 2: InstallMetaLoaderThread(mcId, true,  lv); break;       // Quilt
-            case 3: InstallInstallerThread(mcId, false, lv);  break;       // Forge
-            case 4: InstallInstallerThread(mcId, true,  lv);  break;       // NeoForge
-            case 5: InstallModrinthModThread("qsl", mcId, "quilt", mcId + "-Quilt"); break;
-            case 6: InstallModrinthModThread("fabric-api", mcId, "fabric", mcId + "-Fabric"); break;
+            case 0: InstallVersionThread(mcId, mcUrl, iname); break;
+            case 1: InstallMetaLoaderThread(mcId, false, lv); break;
+            case 2: InstallMetaLoaderThread(mcId, true,  lv); break;
+            case 3: InstallInstallerThread(mcId, false, lv);  break;
+            case 4: InstallInstallerThread(mcId, true,  lv);  break;
             }
-            // ★ 关键：无论成功/取消/失败，都必须清理状态
+            // ---- ② 配件（可叠加，装到对应实例）----
+            if (addon == 0) {
+                // QSL → 需要 Quilt 实例
+                if (loader != 2) {
+                    bool hasQuilt = false;
+                    {
+                        std::lock_guard<std::mutex> lk(g_mcVersMutex);
+                        for (auto& v : g_versions)
+                            if (v.find(mcId) == 0 && v.find("Quilt") != std::string::npos
+                                && v.find("API") == std::string::npos) { hasQuilt = true; break; }
+                    }
+                    if (!hasQuilt) {
+                        SetStatus(L"正在安装 Quilt（QSL 前置）…");
+                        InstallMetaLoaderThread(mcId, true, "");
+                        g_needScanVersions = true;
+                    }
+                }
+                InstallModrinthModThread("qsl", mcId, "quilt", addonInst, av);
+            } else if (addon == 1) {
+                // Fabric API → 需要 Fabric 实例
+                if (loader != 1) {
+                    bool hasFabric = false;
+                    {
+                        std::lock_guard<std::mutex> lk(g_mcVersMutex);
+                        for (auto& v : g_versions)
+                            if (v.find(mcId) == 0 && v.find("Fabric") != std::string::npos
+                                && v.find("API") == std::string::npos) { hasFabric = true; break; }
+                    }
+                    if (!hasFabric) {
+                        SetStatus(L"正在安装 Fabric（Fabric API 前置）…");
+                        InstallMetaLoaderThread(mcId, false, "");
+                        g_needScanVersions = true;
+                    }
+                }
+                InstallModrinthModThread("fabric-api", mcId, "fabric", addonInst, av);
+            }
             TaskRefreshCounters();
             g_taskActive = false;
             g_launching = false;
             g_dlViewHidden = false;
             g_taskPaused = false;
             g_taskBytesPerSec = 0;
-            Fl::awake();   // 唤醒 UI 线程重绘
+            Fl::awake();
         }).detach();
     }
 
@@ -8760,6 +9336,13 @@ public:
         }
     }
 
+    // 刷新按钮：版本类型下拉右侧
+    void refreshBtnRect(int& bx, int& by, int& bw, int& bh) const {
+        int dx, dy, dw, dh;
+        toolbarRect(0, dx, dy, dw, dh);
+        bx = dx + dw + 8; by = dy; bw = 34; bh = 32;
+    }
+
     // ---------- 绘制 ----------
     // 标签页矩形：0=版本 1=模组
     void dlTabRect(int which, int& tx, int& ty, int& tw, int& th) const {
@@ -8898,9 +9481,28 @@ public:
         toolbarRect(0, bx, by, bw, bh);
         bool hot = inRect(bx, by, bw, bh, Fl::event_x(), Fl::event_y());
         fill_round_rect(bx, by, bw, bh, 6, hot ? clr_card_sel() : clr_card());
-        static const char* tn[] = { "正式版", "快照版", "远古版", "所有版本" };
+        static const char* tn[] = { "正式版", "快照版", "远古版", "愚人节", "所有版本" };
         draw_text(bx + 10, by, bw - 34, bh, tn[filterType], clr_text(), 13);
         arrowDown(bx + bw - 16, by + bh / 2, clr_dim());
+
+        // 刷新按钮
+        {
+            int rx, ry, rw, rh;
+            refreshBtnRect(rx, ry, rw, rh);
+            bool rHot = inRect(rx, ry, rw, rh, Fl::event_x(), Fl::event_y());
+            bool busy = (g_mcVersState.load() == 1);
+            fill_round_rect(rx, ry, rw, rh, 6, rHot ? clr_card_sel() : clr_card());
+            int ccx = rx + rw / 2, ccy = ry + rh / 2;
+            fl_color(busy ? clr_dim() : (rHot ? clr_accent() : clr_text()));
+            fl_line_style(FL_SOLID, 2);
+            fl_arc(ccx - 8, ccy - 8, 16, 16, 45, 405);
+            fl_line_style(0);
+            fl_begin_polygon();
+            fl_vertex(ccx + 4, ccy - 9);
+            fl_vertex(ccx + 10, ccy - 6);
+            fl_vertex(ccx + 5, ccy - 2);
+            fl_end_polygon();
+        }
 
         int st = g_mcVersState.load();
         // 只在「正在拉取 + 列表还是空的」时显示百分比（拉完自动消失）
@@ -8958,10 +9560,10 @@ public:
             toolbarRect(0, bx2, by2, bw2, bh2);
             int ih = 30;
             int ly = by2 + bh2;
-            static const char* tn2[] = { "正式版", "快照版", "远古版", "所有版本" };
-            fill_round_rect(bx2, ly, bw2, 4 * ih + 8, 8, clr_card_sel());
-            stroke_round_rect(bx2, ly, bw2, 4 * ih + 8, 8, clr_accent());
-            for (int k = 0; k < 4; ++k) {
+            static const char* tn2[] = { "正式版", "快照版", "远古版", "愚人节", "所有版本" };
+            fill_round_rect(bx2, ly, bw2, 5 * ih + 8, 8, clr_card_sel());
+            stroke_round_rect(bx2, ly, bw2, 5 * ih + 8, 8, clr_accent());
+            for (int k = 0; k < 5; ++k) {
                 int ky = ly + 4 + k * ih;
                 bool hotK = inRect(bx2 + 2, ky, bw2 - 4, ih - 2, Fl::event_x(), Fl::event_y());
                 if (hotK)                 fill_round_rect(bx2 + 2, ky, bw2 - 4, ih - 2, 5, clr_accent2());
@@ -9032,95 +9634,109 @@ public:
 
         // ---------- 加载器选择 ----------
         {
-            int lx = cx, ly = y() + h() - 168;
-            draw_text(lx, ly, 90, 30, "加载器", clr_dim(), 13);
+            draw_text(ldrX(), ldrRow1Y() - 24, 90, 22, "加载器", clr_dim(), 13);
 
-            int bx2 = lx + 76, by2 = ly + 2, bw2 = 200, bh2 = 28;
-            bool hotL = inRect(bx2, by2, bw2, bh2, Fl::event_x(), Fl::event_y());
-            fill_round_rect(bx2, by2, bw2, bh2, 6, hotL ? clr_card_sel() : clr_card());
-            draw_text(bx2 + 10, by2, bw2 - 34, bh2, kLoaderNames[loaderSel], clr_text(), 13);
-            arrowSmall(bx2 + bw2 - 17, by2 + 14, clr_dim());
-
-            // ---------- 加载器版本下拉 ----------
-            int vx = bx2 + bw2 + 10, vw = 180;
-            bool hasVersion = (loaderSel >= 1 && loaderSel <= 4);   // 只有真加载器有版本可选
-            bool hasPre = (loaderSel == 5 || loaderSel == 6);        // QSL / FabricAPI 也有版本
-
-            if (hasVersion || hasPre) {
-                bool notLoaded = (!ldrVersLoaded || ldrVersFor != loaderSel || ldrVersMc != dId);
-        bool busy = (loaderSel >= 0 && loaderSel < 7 && ldrBusy[loaderSel].load() == 1);
-
-                std::string vtext;
-                Fl_Color vcol = clr_text();
-                if (notLoaded || busy) {
-                    vtext = "正在获取…";
-                    vcol  = clr_dim();
-                } else if (ldrSel >= 0 && ldrSel < (int)ldrVers.size()) {
-                    vtext = ldrVers[ldrSel];
-                } else if (!ldrVersErr.empty()) {
-                    vtext = ldrVersErr;
-                    vcol  = clr_err();
-                } else {
-                    vtext = "（无可用版本）";
-                    vcol  = clr_err();
-                }
-
-                bool hotV = inRect(vx, by2, vw, bh2, Fl::event_x(), Fl::event_y());
-                fill_round_rect(vx, by2, vw, bh2, 6, hotV ? clr_card_sel() : clr_card());
-                draw_text(vx + 10, by2, vw - 34, bh2, vtext, vcol, 12);
-                arrowSmall(vx + vw - 17, by2 + 14, clr_dim());
-
-                // 版本下拉展开
-                if (ldrVerOpen && !ldrVers.empty()) {
-                    int showN = (int)ldrVers.size() > 8 ? 8 : (int)ldrVers.size();
-                    int lh = showN * 26 + 8;
-                    int ly3 = by2 + bh2 + 2;
-                    if (ly3 + lh > y() + h() - 10) ly3 = by2 - lh - 2;
-                    fill_round_rect(vx, ly3, vw, lh, 8, clr_card_sel());
-                    stroke_round_rect(vx, ly3, vw, lh, 8, clr_accent());
-                    for (int k = 0; k < showN; ++k) {
-                        int i2 = k + ldrVerScroll;
-                        if (i2 >= (int)ldrVers.size()) break;
-                        int ky2 = ly3 + 4 + k * 26;
-                        bool hotK2 = inRect(vx + 2, ky2, vw - 4, 24, Fl::event_x(), Fl::event_y());
-                        if (hotK2)               fill_round_rect(vx + 2, ky2, vw - 4, 24, 5, clr_accent2());
-                        else if (i2 == ldrSel)   fill_round_rect(vx + 2, ky2, vw - 4, 24, 5, clr_card());
-                        Fl_Color tc2 = hotK2 ? FL_WHITE : (i2 == ldrSel ? clr_ok() : clr_text());
-                        draw_text(vx + 12, ky2, vw - 24, 24, ldrVers[i2], tc2, 12);
-                    }
-                }
+            // ★ 第一行：主加载器（5 个）
+            int btnY = ldrRow1Y();
+            const char* mainLdr[5] = { "原版", "Fabric", "Quilt", "Forge", "NeoForge" };
+            for (int i = 0; i < 5; ++i) {
+                int px = ldrMainX(i);
+                bool on  = (loaderSel == i);
+                bool hot = inRect(px, btnY, LBW, LBH, Fl::event_x(), Fl::event_y());
+                fill_round_rect(px, btnY, LBW, LBH, 6,
+                                on ? clr_accent2() : (hot ? clr_card_sel() : clr_card()));
+                draw_text_center(px, btnY, LBW, LBH, mainLdr[i], on ? (Fl_Color)FL_WHITE : clr_text(), 12);
             }
 
-            // 当前选择的说明
-            std::string hint;
-            if (loaderSel == 0)      hint = "只装原版，不加任何加载器";
-            else if (loaderSel == 1) hint = "Fabric 加载器";
-            else if (loaderSel == 2) hint = "Quilt 加载器";
-            else if (loaderSel == 3) hint = "Forge 加载器";
-            else if (loaderSel == 4) hint = "NeoForge 加载器";
-            else if (loaderSel == 5) hint = "QSL 前置库（装到 Quilt 实例）";
-            else                     hint = "Fabric API 前置库（装到 Fabric 实例）";
-            draw_text(vx + vw + 14, by2, cw - bw2 - vw - 108, bh2, hint, clr_dim(), 11);
+            // ★ 第二行：配件（2 个）
+            int row2Y = ldrRow2Y();
+            const char* addonNames[2] = { "QSL", "Fabric API" };
+            for (int i = 0; i < 2; ++i) {
+                int px = ldrAddonX(i);
+                bool on  = (addonSel == i);
+                bool hot = inRect(px, row2Y, ABW, LBH, Fl::event_x(), Fl::event_y());
+                fill_round_rect(px, row2Y, ABW, LBH, 6,
+                                on ? clr_ok() : (hot ? clr_card_sel() : clr_card()));
+                draw_text_center(px, row2Y, ABW, LBH, addonNames[i],
+                                 on ? (Fl_Color)FL_WHITE : clr_text(), 11);
+            }
 
-            // 展开的下拉列表
-            if (loaderDropOpen) {
-                int listH = 7 * 28 + 8;
-                int ly2 = by2 + bh2 + 2;
-                if (ly2 + listH > y() + h() - 10) ly2 = by2 - listH - 2;
-                fill_round_rect(bx2, ly2, bw2, listH, 8, clr_card_sel());
-                stroke_round_rect(bx2, ly2, bw2, listH, 8, clr_accent());
-                for (int k = 0; k < 7; ++k) {
-                    int ky = ly2 + 4 + k * 28;
-                    bool hotK = inRect(bx2 + 2, ky, bw2 - 4, 26, Fl::event_x(), Fl::event_y());
-                    if (hotK)          fill_round_rect(bx2 + 2, ky, bw2 - 4, 26, 5, clr_accent2());
-                    else if (k == loaderSel) fill_round_rect(bx2 + 2, ky, bw2 - 4, 26, 5, clr_card());
-                    Fl_Color tc = hotK ? FL_WHITE : (k == loaderSel ? clr_ok() : clr_text());
-                    draw_text(bx2 + 12, ky, bw2 - 24, 26, kLoaderNames[k], tc, 12);
+            // ===== 版本下拉（第二行右侧，两个独立下拉框）=====
+            //   左：加载器版本（loaderSel>=1 时才画）
+            //   右：配件版本（addonSel>=0 时才画）
+            //   右：配件版本（addonSel>=0 时才画）
+            //   两者互不覆盖，可以各自选各自的版本。
+            int by2 = row2Y;
+            int bh2 = LBH;
+            int vw  = VW;
+
+            // 通用绘制：一个下拉框 + 展开列表
+            auto drawDrop = [&](int dx, const std::string& txt, Fl_Color tc,
+                                bool warn, bool open,
+                                const std::vector<std::string>& vs, int sel, int scroll) {
+                bool hotV = inRect(dx, by2, vw, bh2, Fl::event_x(), Fl::event_y());
+                fill_round_rect(dx, by2, vw, bh2, 6, hotV ? clr_card_sel() : clr_card());
+                if (warn) stroke_round_rect(dx, by2, vw, bh2, 6, fl_rgb_color(230, 170, 70));
+                draw_text(dx + 10, by2, vw - 34, bh2, txt, tc, 12);
+                arrowSmall(dx + vw - 17, by2 + 14, clr_dim());
+                if (!open) return;
+                int n = (int)vs.size();
+                int showN = n > 8 ? 8 : n; if (showN < 2) showN = 2;
+                int lh  = showN * 26 + 8;
+                int ly3 = by2 + bh2 + 2;
+                if (ly3 + lh > y() + h() - 10) ly3 = by2 - lh - 2;
+                fill_round_rect(dx, ly3, vw, lh, 8, clr_card_sel());
+                stroke_round_rect(dx, ly3, vw, lh, 8,
+                                  warn ? fl_rgb_color(230, 170, 70) : clr_accent());
+                if (n == 0) {
+                    draw_text(dx + 12, ly3 + 4, vw - 24, 26, "（空）", clr_dim(), 11);
                 }
+                for (int k = 0; k < showN; ++k) {
+                    int i2 = k + scroll;
+                    if (i2 < 0 || i2 >= n) continue;
+                    int ry3 = ly3 + 4 + k * 26;
+                    bool selV = (i2 == sel);
+                    bool hovV = inRect(dx + 4, ry3, vw - 8, 26, Fl::event_x(), Fl::event_y());
+                    if (selV || hovV)
+                        fill_round_rect(dx + 4, ry3, vw - 8, 26, 4,
+                                        selV ? (warn ? fl_rgb_color(180, 130, 50) : clr_accent2())
+                                             : clr_card());
+                    draw_text(dx + 12, ry3, vw - 24, 26, vs[i2],
+                              selV ? (Fl_Color)FL_WHITE : clr_text(), 11);
+                }
+            };
+
+            // ---------- ① 加载器版本下拉（左）----------
+            if (loaderSel >= 1) {
+                int lx2 = ldrVerX2();
+                std::string vtext; Fl_Color vcol = clr_text();
+                draw_text(lx2, by2 - 18, vw, 16, "加载器版本", clr_dim(), 11);
+                bool notLoaded = (!ldrVersLoaded || ldrVersFor != loaderSel || ldrVersMc != dId);
+                bool busy = (loaderSel < 7 && ldrBusy[loaderSel].load() == 1);
+                if (notLoaded || busy)                          { vtext = "正在获取…"; vcol = clr_dim(); }
+                else if (ldrSel >= 0 && ldrSel < (int)ldrVers.size()) vtext = ldrVers[ldrSel];
+                else if (!ldrVersErr.empty())                   { vtext = ldrVersErr; vcol = clr_err(); }
+                else                                            { vtext = "（无可用版本）"; vcol = clr_err(); }
+                drawDrop(lx2, vtext, vcol, false, ldrVerOpen, ldrVers, ldrSel, ldrVerScroll);
+            }
+
+            // ---------- ② 配件版本下拉（右）----------
+            if (addonSel >= 0) {
+                const char* alab = (addonSel == 0) ? "QSL 版本" : "Fabric API 版本";
+                int ax2 = addonVerX();
+                std::string vtext; Fl_Color vcol = clr_text();
+                draw_text(ax2, by2 - 18, vw, 16, alab, fl_rgb_color(230, 170, 70), 11);
+                bool notLoaded = (!addonVersLoaded || addonVersFor != addonSel || addonVersMc != dId);
+                bool busy = (ldrBusy[addonSel == 0 ? 5 : 6].load() == 1);
+                if (notLoaded || busy)                               { vtext = "正在获取…"; vcol = clr_dim(); }
+                else if (addonVerSel >= 0 && addonVerSel < (int)addonVers.size()) vtext = addonVers[addonVerSel];
+                else if (!addonVersErr.empty())                      { vtext = addonVersErr; vcol = clr_err(); }
+                else                                                 { vtext = "（无可用版本）"; vcol = clr_err(); }
+                drawDrop(ax2, vtext, vcol, true, addonVerOpen, addonVers, addonVerSel, addonVerScroll);
             }
         }
 
-        draw_text(cx, y() + h() - 108, cw, 24,
+        draw_text(cx, y() + h() - 78, cw - 200, 24,
                   "点右下角「下载并安装」把这个版本安装到本地", clr_dim(), 12);
 
         if (!g_status.empty())
@@ -9472,11 +10088,12 @@ public:
             }
 
             drawScrollbar(cx, cw, listTop, listBot, contentH, modVerScroll);
+            fl_pop_clip();   // ★ 必须与上面的 fl_push_clip 配对，否则后续绘制全被裁剪
         }
 
         // ---------- 下载按钮 ----------
         // 版本列表后台加载完成后，默认选中第一个（否则按钮一直是灰的）
-        if (modVerSel < 0 && !g_modVerNames.empty()) modVerSel = 0;
+        if (modVerSel < 0 && !g_modVerNames.empty()) { modVerSel = 0; redraw(); }
         int dbx = x() + w() - 170, dby = y() + h() - 60, dbw = 150, dbh = 42;
         bool canDl = (modVerSel >= 0 && modVerSel < (int)g_modVerFiles.size());
         bool hotD = canDl && inRect(dbx, dby, dbw, dbh, Fl::event_x(), Fl::event_y());
@@ -9585,7 +10202,7 @@ public:
     // 触发模组搜索（UI 线程同步，1~2 秒）
     void doModSearch(const std::string& q) {
         std::string query = q;
-        if (query.empty() && modSearch) query = modSearch->value();
+        if (query.empty() && modSearch) query = safe_str(modSearch->value());
         modQuery = query;
 
         g_modState = 1;
@@ -9637,9 +10254,27 @@ public:
         std::string fnam = mf.name;
         if (url.empty() || fnam.empty()) return;
 
+        // ★ 弹资源管理器式文件夹选择框，选择模组下载位置（默认指向当前实例 mods）
+        std::string targetDir;
+        {
+            std::string cur = InstanceModsDir().u8string();
+            if (!PickFolderAt(g_hwnd, targetDir, "选择模组下载位置", cur)) return;
+        }
+
         { auto hits = snapshotModHits(); if (modDetail >= 0 && modDetail < (int)hits.size()) g_modDetailTitle = hits[modDetail].title; }
-        std::thread([url, fnam]() { InstallModVersionThread(url, fnam); }).detach();
+        // ★ 复用全局下载进度视图（和启动下载同一套 UI/暂停/取消）
+        g_progCur = 0; g_progTotal = 0; g_dlBytes = 0;
+        g_dlTarget = U8ToW(g_modDetailTitle);
+        TaskReset();
+        g_launching = true;
+        g_dlCancel = false;
+        g_dlViewHidden = false;
+        g_taskPaused = false;
+        g_taskBytesPerSec = 0;
+        std::thread([url, fnam, targetDir]() { InstallModVersionThread(url, fnam, targetDir); }).detach();
         g_status = L"正在下载：" + U8ToW(fnam);
+        PageDownload* self = this;
+        Fl::awake([](void* p) { auto* pg = (PageDownload*)p; if (pg) pg->redraw(); }, self);
         redraw();
     }
 
@@ -9733,6 +10368,34 @@ public:
 
         int mx = Fl::event_x(), my = Fl::event_y();
 
+        // ★ 加载器/配件版本下拉展开时：滚轮滚动列表
+        if (e == FL_MOUSEWHEEL && detailIdx >= 0) {
+            auto scrollList = [&](int dx, const std::vector<std::string>& vs,
+                                  bool& open, int& sc) -> int {
+                if (!open) return -1;
+                int n = (int)vs.size();
+                int showN = n > 8 ? 8 : n; if (showN < 2) showN = 2;
+                int lh  = showN * 26 + 8;
+                int row2Y = ldrRow2Y();
+                int ly3 = row2Y + LBH + 2;
+                if (ly3 + lh > y() + h() - 10) ly3 = row2Y - lh - 2;
+                int ex = Fl::event_x(), ey = Fl::event_y();
+                int vw = ldrVerW();
+                if (ex >= dx && ex < dx + vw && ey >= ly3 && ey < ly3 + lh) {
+                    sc -= Fl::event_dy();
+                    int maxSc = n - showN;
+                    if (maxSc < 0) maxSc = 0;
+                    if (sc < 0) sc = 0;
+                    if (sc > maxSc) sc = maxSc;
+                    redraw();
+                    return 1;
+                }
+                return -1;
+            };
+            if (ldrVerOpen   && scrollList(ldrVerX2(), ldrVers,   ldrVerOpen,   ldrVerScroll)   == 1) return 1;
+            if (addonVerOpen && scrollList(addonVerX(), addonVers, addonVerOpen, addonVerScroll) == 1) return 1;
+        }
+
         // 移动类事件不改状态（只在 PUSH 里处理点击）
         if (e != FL_PUSH || Fl::event_button() != FL_LEFT_MOUSE) {
             // ★ 直接按坐标控制光标：在输入框矩形内 = I 形，否则 = 箭头
@@ -9816,7 +10479,7 @@ public:
                 if (inRect(rx, ry, rw, rh, mx, my)) {
                     if (g_modCat != k) {
                         g_modCat = k;
-                        doModSearch(modSearch ? modSearch->value() : "");
+                        doModSearch(modSearch ? safe_str(modSearch->value()) : "");
                     }
                     return 1;
                 }
@@ -9875,7 +10538,7 @@ public:
                         srcDropOpen = false;
                         if (g_modSource != k) {
                             g_modSource = k;
-                            doModSearch(modSearch ? modSearch->value() : "");
+                            doModSearch(modSearch ? safe_str(modSearch->value()) : "");
                         }
                         redraw();
                         return 1;
@@ -9928,72 +10591,108 @@ public:
             // ========== 详情页的加载器 / 版本下拉（优先处理）==========
             if (detailIdx >= 0) {
                 int cx = x() + 20, cw = w() - 40;
-                int lx = cx, ly = y() + h() - 168;
-                int bx2 = lx + 76, by2 = ly + 2, bw2 = 200, bh2 = 28;
-                int vx = bx2 + bw2 + 10, vw = 180;
+                // ★ 全部使用与绘制相同的共享坐标
+                int row1Y = ldrRow1Y(), row2Y = ldrRow2Y();
+                int vx = ldrVerX(), vw = ldrVerW(), bh2 = LBH;
 
-                // ---------- 版本下拉已展开 ----------
-                if (ldrVerOpen) {
-                    int showN = (int)ldrVers.size() > 8 ? 8 : (int)ldrVers.size();
-                    int lh = showN * 26 + 8;
-                    int ly3 = by2 + bh2 + 2;
-                    if (ly3 + lh > y() + h() - 10) ly3 = by2 - lh - 2;
-                    if (mx >= vx && mx < vx + vw && my >= ly3 && my < ly3 + lh) {
-                        int k = (my - ly3 - 4) / 26;
-                        int i2 = k + ldrVerScroll;
-                        if (i2 >= 0 && i2 < (int)ldrVers.size()) {
-                            ldrSel = i2;
+                // ---------- 版本下拉已展开：先处理列表点击 ----------
+                // ★ 两个下拉框各自独立：先判断点的是哪一个的列表
+                {
+                    auto hitList = [&](int dx, const std::vector<std::string>& vs, int& sel,
+                                       int& scroll, bool& open) -> int {
+                        if (!open) return -1;
+                        int n = (int)vs.size();
+                        int showN = n > 8 ? 8 : n; if (showN < 2) showN = 2;
+                        int lh  = showN * 26 + 8;
+                        int ly3 = row2Y + bh2 + 2;
+                        if (ly3 + lh > y() + h() - 10) ly3 = row2Y - lh - 2;
+                        if (mx >= dx && mx < dx + vw && my >= ly3 && my < ly3 + lh) {
+                            int k  = (my - ly3 - 4) / 26;
+                            int i2 = k + scroll;
+                            if (i2 >= 0 && i2 < n) { sel = i2; open = false; redraw(); }
+                            return 1;
+                        }
+                        open = false;
+                        redraw();
+                        return 1;
+                    };
+                    if (ldrVerOpen) {
+                        int r = hitList(ldrVerX2(), ldrVers, ldrSel, ldrVerScroll, ldrVerOpen);
+                        if (r == 1) return 1;
+                    }
+                    if (addonVerOpen) {
+                        int r = hitList(addonVerX(), addonVers, addonVerSel, addonVerScroll, addonVerOpen);
+                        if (r == 1) return 1;
+                    }
+                }
+
+                // ---------- 主加载器（第一行，5 个）----------
+                for (int i = 0; i < 5; ++i) {
+                    int px = ldrMainX(i);
+                    if (inRect(px, row1Y, LBW, LBH, mx, my)) {
+                        if (loaderSel != i) {
+                            loaderSel = i;
+                            loaderDropOpen = false;
                             ldrVerOpen = false;
-                            redraw();
+                            ldrVersLoaded = false;
+                            ldrVers.clear();
+                            ldrSel = -1;
+                            ldrVersErr.clear();
+                            if (i >= 1) loadLoaderVersions();
+                            // ★ 加载器与配件一一对应：配件只认它自己的加载器
+                            if (addonSel == 0 && i != 2) addonSel = -1;   // QSL 只认 Quilt
+                            if (addonSel == 1 && i != 1) addonSel = -1;   // Fabric API 只认 Fabric
                         }
-                        return 1;
-                    }
-                    ldrVerOpen = false;
-                    redraw();
-                    return 1;
-                }
-
-                // ---------- 加载器下拉已展开 ----------
-                if (loaderDropOpen) {
-                    int listH = 7 * 28 + 8;
-                    int ly2 = by2 + bh2 + 2;
-                    if (ly2 + listH > y() + h() - 10) ly2 = by2 - listH - 2;
-                    if (mx >= bx2 && mx < bx2 + bw2 && my >= ly2 && my < ly2 + listH) {
-                        int k = (my - ly2 - 4) / 28;
-                        if (k >= 0 && k < 7) {
-                            if (loaderSel != k) {
-                                loaderSel = k;
-                                ldrVersLoaded = false;   // 换了加载器要重新拉版本
-                                ldrVers.clear();
-                                ldrSel = -1;
-                                ldrVersErr.clear();
-                                loadLoaderVersions();   // ★ 切换加载器后立即后台拉取版本
-                            }
-                            redraw();
-                        }
-                        return 1;
-                    }
-                    loaderDropOpen = false;
-                    redraw();
-                    return 1;
-                }
-
-                // ---------- 点加载器框 → 展开 ----------
-                if (inRect(bx2, by2, bw2, bh2, mx, my)) {
-                    loaderDropOpen = true;
-                    redraw();
-                    return 1;
-                }
-
-                // ---------- 点版本框 → 展开 ----------
-                if (loaderSel >= 1) {
-                    if (inRect(vx, by2, vw, bh2, mx, my)) {
-                        if (ldrVers.empty()) loadLoaderVersions();   // 首次点先拉取
-                        ldrVerOpen = !ldrVerOpen;
-                        ldrVerScroll = 0;
                         redraw();
                         return 1;
                     }
+                }
+
+                // ---------- 配件（第二行，2 个，点击切换）----------
+                for (int i = 0; i < 2; ++i) {
+                    int px = ldrAddonX(i);
+                    if (inRect(px, row2Y, ABW, LBH, mx, my)) {
+                        int want = (addonSel == i) ? -1 : i;
+                        // ★ 一一对应：选配件时把主加载器切成它唯一匹配的那个
+                        int needLdr = (want == 0) ? 2 : (want == 1 ? 1 : -1);   // QSL→Quilt, FabAPI→Fabric
+                        if (needLdr > 0 && loaderSel != needLdr) {
+                            loaderSel = needLdr;
+                            loaderDropOpen = false; ldrVerOpen = false;
+                            ldrVersLoaded = false; ldrVers.clear(); ldrSel = -1; ldrVersErr.clear();
+                            loadLoaderVersions();
+                        }
+                        addonSel = want;
+                        // 选了配件就拉配件自己的版本（清掉旧的）
+                        addonVerOpen = false;
+                        if (want >= 0) {
+                            if (!(addonVersLoaded && addonVersFor == want && addonVersMc == dId)) {
+                                addonVers.clear(); addonVerSel = -1; addonVersErr.clear();
+                                loadLoaderVersions(true, want);
+                            }
+                        }
+                        redraw();
+                        return 1;
+                    }
+                }
+
+                // ---------- 点版本框 → 展开对应那个下拉 ----------
+                //   ① 加载器版本下拉（左，loaderSel>=1 才有）
+                if (loaderSel >= 1 && inRect(ldrVerX2(), row2Y, vw, bh2, mx, my)) {
+                    if (ldrVers.empty()) loadLoaderVersions();
+                    ldrVerOpen = !ldrVerOpen;
+                    ldrVerScroll = 0;
+                    addonVerOpen = false;
+                    redraw();
+                    return 1;
+                }
+                //   ② 配件版本下拉（右，addonSel>=0 才有）
+                if (addonSel >= 0 && inRect(addonVerX(), row2Y, vw, bh2, mx, my)) {
+                    if (addonVers.empty()) loadLoaderVersions(true, addonSel);
+                    addonVerOpen = !addonVerOpen;
+                    addonVerScroll = 0;
+                    ldrVerOpen = false;
+                    redraw();
+                    return 1;
                 }
             }
 
@@ -10012,12 +10711,31 @@ public:
             int bx, by, bw, bh;
             toolbarRect(0, bx, by, bw, bh);
 
+            // 刷新按钮
+            {
+                int rx, ry, rw, rh;
+                refreshBtnRect(rx, ry, rw, rh);
+                if (inRect(rx, ry, rw, rh, mx, my)) {
+                    if (g_mcVersState.load() != 1) {
+                        g_mcVersState = 1;
+                        g_mcVersProg = 0;
+                        SetStatus(L"正在刷新版本清单…");
+                        std::thread([]() {
+                            try { std::locale::classic(); } catch (...) {}
+                            FetchManifestThread();
+                        }).detach();
+                        redraw();
+                    }
+                    return 1;
+                }
+            }
+
             // 展开时：先判断点在哪一项
             if (filterDropOpen) {
                 int ih = 30;
-                if (mx >= bx && mx < bx + bw && my >= by + bh && my < by + bh + 4 * ih) {
+                if (mx >= bx && mx < bx + bw && my >= by + bh && my < by + bh + 5 * ih) {
                     int k = (my - by - bh) / ih;
-                    if (k >= 0 && k < 4) {
+                    if (k >= 0 && k < 5) {
                         filterType = k;
                         filterDropOpen = false;
                         rebuild();
@@ -10191,6 +10909,7 @@ public:
             modeBtn[i]->callback([](Fl_Widget* w, void* d) {
                 g_userMode = ((ModeBtn*)w)->idx_;
                 ((PageUser*)d)->syncMode();
+                Fl::flush();   // 立即重绘，避免旧控件残影叠在标签上
             }, this);
             addTo(this, modeBtn[i], 30 + i * 150, 20);
         }
@@ -10252,12 +10971,17 @@ public:
             std::string nname = (idx >= 0 && idx < (int)g_cfg.accounts.size())
                               ? g_cfg.accounts[idx].name : std::string("?");
             fl_line_style(0, 0);   // 确保线型状态干净
-            // 直接画（绕过 draw_text 的 ellipsize 逻辑）
             {
+                // ★ 名字限制在 [nmX, refX-8] 之间，超出用省略号截断，
+                //   否则长名字会盖住右边的刷新/换皮肤/删除图标按钮。
+                int nmW = refX - 8 - nmX;
+                if (nmW < 24) nmW = 24;
                 fl_font(FL_HELVETICA, 14);
+                std::string shown = ((int)fl_width(nname.c_str()) <= nmW)
+                                  ? nname : utf8_ellipsize(nname, 14, nmW);
                 fl_color(sel ? clr_text() : clr_dim());
                 int byy = ry + 3 + ((rh - 6) + (int)fl_height()) / 2 - (int)fl_descent();
-                fl_draw(nname.c_str(), nmX, byy);
+                fl_draw(shown.c_str(), nmX, byy);
             }
 
             int by = ry + (rh - ICON_BTN) / 2;
@@ -10386,29 +11110,29 @@ public:
         bool third = (g_userMode == 0);
         bool ms    = (g_userMode == 2);
 
-        // ★ 用 hidden_ 标志 + 移出屏幕（hide() 会被 FLTK 的 show() 覆盖）
-        auto setVis = [](RoundInput* w, bool vis) {
-            if (!w) return;
-            w->hidden_ = !vis;
-            if (vis) w->show();
-            else    w->position(-9999, -9999);   // ★ 移出屏幕，避免拦截点击
-        };
-        setVis(edServer, third);
-        setVis(edPass, third);
-        setVis(edUser, !ms);
+        // ★ 隐藏方式：只翻转 hidden_ 标志（RoundInput 的 draw/handle 开头直接 return）。
+        //   不再 position(-9999)：那样会把输入框永久挪走，切回模式时没恢复坐标，
+        //   控件就叠在标签上，过一会儿反复 restore 才跳回去。
+        if (edServer) edServer->hidden_ = !third;
+        if (edPass)   edPass->hidden_   = !third;
+        if (edUser)   edUser->hidden_   = ms;   // 第三方 / 离线都要填用户名
         if (btnGo) {
             btnGo->label(third ? "登录" : (ms ? "开始微软登录" : "创建账号"));
-            btnGo->redraw();
         }
         for (int i = 0; i < 3; ++i) if (modeBtn[i]) modeBtn[i]->redraw();
         redraw();
     }
 
+    void onShown() override {
+        // ★ 进入用户页时同步登录方式：只翻 hidden_ 标志，不挪坐标
+        syncMode();
+    }
+
     void doLogin() {
         if (g_userMode == 0) {
-            std::string srv = edServer ? edServer->value() : "";
-            std::string usr = edUser ? edUser->value() : "";
-            std::string pwd = edPass ? edPass->value() : "";
+            std::string srv = edServer ? safe_str(edServer->value()) : "";
+            std::string usr = edUser ? safe_str(edUser->value()) : "";
+            std::string pwd = edPass ? safe_str(edPass->value()) : "";
             if (srv.empty() || usr.empty()) { SetStatus(L"服务器地址和用户名不能为空"); redraw(); return; }
             SetStatus(L"正在登录…");
             redraw();
@@ -10418,7 +11142,7 @@ public:
                 else                                     SetStatus(L"登录失败：" + U8ToW(err));
             }).detach();
         } else if (g_userMode == 1) {
-            std::string usr = edUser ? edUser->value() : "";
+            std::string usr = edUser ? safe_str(edUser->value()) : "";
             if (usr.empty()) { SetStatus(L"玩家名不能为空"); redraw(); return; }
             CreateOfflineAccount(usr);
             refresh();   // ★ 立即刷新账号列表，不用切页面
@@ -10477,8 +11201,10 @@ public:
         } else if (g_userMode == 1) {
             draw_text(lx, y() + 130, 80, 34, "玩家名", clr_dim(), 13);
         } else {
-            // ★ 提示放到顶部（原来 84 和服务器输入框重叠）
-            draw_text(lx, y() + 40, w() - 60, 30,
+            // ★ 提示放在三个选项卡按钮下方。按钮占 y+20 ~ y+56，
+            //   原来画在 y+40 会直接压住「微软登录」按钮。
+            //   微软模式下输入框从 y+130 开始，所以 y+70 这段是空的。
+            draw_text(lx, y() + 70, w() - 60, 30,
                       "微软登录会打开浏览器，按提示输入验证码完成授权。", clr_dim(), 13);
         }
 
@@ -11388,14 +12114,14 @@ public:
         if (appIcon) appIcon->draw(cx, cy, 72, 72);
         else fill_round_rect(cx, cy, 72, 72, 14, clr_accent2());
         draw_text(cx + 90, cy + 2, 480, 34, "ReignLaunch", clr_text(), 22);
-        draw_text(cx + 90, cy + 40, 480, 24, "Minecraft 启动器", clr_dim(), 14);
+        draw_text(cx + 90, cy + 40, 480, 24, "Reign Launch", clr_dim(), 14);
 
         // ---------- 基本信息 ----------
         int ly = y() + 130;
         struct KV { const char* k; std::string v; };
         KV rows[] = {
             { "版本",     APP_VER_STR },
-            { "制作人",   "加纳Brightchaserove（抖音）" },
+            { "制作人",   "加纳GanarilMyrth（抖音）" },
             { "游戏目录", g_cfg.gameDir },
         };
         for (auto& r : rows) {
@@ -11503,7 +12229,6 @@ public:
 };
 
 // ============================ 主窗口 ============================
-static PageLaunch*   pageLaunch   = nullptr;
 static PageDownload* pageDownload = nullptr;
 static PageInstance* pageInstance = nullptr;
 static PageUser*     pageUser     = nullptr;
@@ -11868,11 +12593,38 @@ static void ui_tick(void*) {
 }
 
 int main(int argc, char** argv) {
+    // 运行期平台检测
+    {
+        typedef LONG (WINAPI* RtlGetVersionFn)(PRTL_OSVERSIONINFOW);
+        RTL_OSVERSIONINFOW osv{};
+        osv.dwOSVersionInfoSize = sizeof(osv);
+        bool ok = false;
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        if (nt) {
+            auto fn = (RtlGetVersionFn)GetProcAddress(nt, "RtlGetVersion");
+            if (fn && fn(&osv) == 0) ok = (osv.dwPlatformId == VER_PLATFORM_WIN32_NT);
+        }
+        if (!ok) {
+            MessageBoxW(nullptr,
+                L"ReignLaunch 目前只支持 Windows 系统。\n\n"
+                L"Linux / macOS 版本正在开发中，敬请期待。\n\n"
+                L"点击「确定」后将自动退出。",
+                L"ReignLaunch — 不支持的系统", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+            return 1;
+        }
+        if (osv.dwMajorVersion < 10) {
+            std::wstring m = L"ReignLaunch 需要 Windows 10 或更高版本。\n\n当前系统：Windows ";
+            m += std::to_wstring(osv.dwMajorVersion) + L"." + std::to_wstring(osv.dwMinorVersion);
+            m += L" (build " + std::to_wstring(osv.dwBuildNumber) + L")\n\n点击「确定」后将自动退出。";
+            MessageBoxW(nullptr, m.c_str(), L"ReignLaunch — 系统版本过低", MB_OK | MB_ICONWARNING);
+            return 1;
+        }
+    }
     // 命名互斥体跨进程可见；已存在说明另一个实例在跑
     HANDLE hSingle = CreateMutexW(nullptr, TRUE, L"Global\\ReignLaunch_SingleInstance_v1");
     if (hSingle && GetLastError() == ERROR_ALREADY_EXISTS) {
         // 找到已有窗口并前置
-        HWND prev = FindWindowW(nullptr, L"ReignLaunch - Minecraft 启动器");
+        HWND prev = FindWindowW(nullptr, L"Reign Launch");
         if (prev) {
             ShowWindow(prev, SW_RESTORE);
             SetForegroundWindow(prev);
@@ -11885,6 +12637,8 @@ int main(int argc, char** argv) {
     }
     // 预初始化 C++ locale（MinGW 下工作线程首次构造 locale 会崩溃）
     try { std::locale::classic(); (void)std::locale(); } catch (...) {}
+    // ★ 崩溃诊断：未捕获的 C++ 异常 / SEH 异常都写日志，方便定位
+    installCrashHandlers();
     // ---- 初始化 core ----
     wchar_t appdata[MAX_PATH] = { 0 };
     SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata);
@@ -11903,7 +12657,7 @@ int main(int argc, char** argv) {
 
     const int W = 1060, H = 680, HEADER_H = 66;
 
-    g_win = new MainWindow(W, H, "ReignLaunch - Minecraft 启动器");
+    g_win = new MainWindow(W, H, "Reign Launch");
     g_win->color(clr_bg());
     // ★ 允许缩放：最小 900x600，最大不设限（但禁止最大化按钮）
     g_win->size_range(900, 600);
@@ -12163,7 +12917,7 @@ int main(int argc, char** argv) {
         if (g_avatarFetching.exchange(true)) return;
         std::thread([]() {
             try { std::locale::classic(); } catch (...) {}
-            RefreshAllAvatars();
+            RefreshAllAvatars(true);   // ★ 启动时强制重拉联网账号的头像
             g_avatarFetching = false;
         }).detach();
     });
