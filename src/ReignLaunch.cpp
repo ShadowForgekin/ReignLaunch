@@ -5146,7 +5146,7 @@ static void UpdateThread(bool interactive) {
                         std::string an = a.value("name", std::string());
                         if (an == "Updater.exe")
                             updaterUrl = a.value("browser_download_url", std::string());
-                        if (an == "ReignLaunch.exe") {
+                        if (an == "RL.exe" || an == "ReignLaunch.exe") {
                             url = a.value("browser_download_url", std::string());
                             break;
                         }
