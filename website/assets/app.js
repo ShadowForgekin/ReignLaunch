@@ -373,7 +373,6 @@ function renderAnnouncements(info) {
   }));
   const rels = (info && (info._all || [info]) || [])
     .filter((r) => r && !r.draft && r.published_at)
-    .slice(0, 8)
     .map((r) => {
       const date = fmtDate(timeOf(r.published_at));
       const isPre = r.prerelease ? '<span class="news-tag">预发布</span>' : '<span class="news-tag ok">正式版</span>';
